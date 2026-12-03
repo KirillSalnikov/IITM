@@ -1,0 +1,128 @@
+#pragma once
+#include "dense.hpp"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <stdexcept>
+struct Grid {
+    std::vector<double> x, w;
+};
+inline Grid gauss(int count, double lo, double hi) {
+    Grid g;
+    g.x.resize(count);
+    g.w.resize(count);
+    for (int i = 0; i < (count + 1) / 2; i++) {
+        double z = std::cos(M_PI * (i + .75) / (count + .5)), dp = 0;
+        for (int iter = 0; iter < 30; iter++) {
+            double p = 1, prev = 0;
+            for (int j = 1; j <= count; j++) {
+                double v = ((2 * j - 1) * z * p - (j - 1) * prev) / j;
+                prev = p;
+                p = v;
+            }
+            dp = count * (prev - z * p) / (1 - z * z);
+            double delta = p / dp;
+            if (std::abs(delta) < 2e-16)
+                break;
+            z -= delta;
+            if (iter == 29)
+                throw std::runtime_error("Gauss root iteration");
+        }
+        double d = (hi - lo) * .5;
+        g.x[i] = (hi + lo) * .5 - d * z;
+        g.x[count - 1 - i] = (hi + lo) * .5 + d * z;
+        g.w[i] = g.w[count - 1 - i] = 2 * d / ((1 - z * z) * dp * dp);
+    }
+    return g;
+}
+struct Mode {
+    int l, m, pol, offset;
+    int components() const { return pol + 1; }
+};
+inline std::vector<Mode> modes(int L, int sector, int parity) {
+    std::vector<Mode> out;
+    int off = 0;
+    for (int l = 1; l <= L; l++)
+        for (int m = -l; m <= l; m++)
+            if ((m % 6 + 6) % 6 == sector) {
+                int p = (l + m + parity) % 2;
+                out.push_back({l, m, p, off});
+                off += 1 + p;
+            }
+    return out;
+}
+struct Angular {
+    std::vector<double> d, pi, tau;
+    int half;
+};
+inline Angular angular(const std::vector<Mode> &modes, const Grid &theta) {
+    Angular a;
+    a.half = theta.x.size() / 2;
+    size_t len = modes.size() * a.half;
+    a.d.resize(len);
+    a.pi.resize(len);
+    a.tau.resize(len);
+    int L = modes.empty() ? 0 : modes.back().l;
+    std::vector<std::vector<int>> by_m(2 * L + 1);
+    for (int j = 0; j < int(modes.size()); j++)
+        by_m[modes[j].m + L].push_back(j);
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int m = -L; m <= L; m++) {
+        const auto &ids = by_m[L + m];
+        if (ids.empty())
+            continue;
+        int k = std::abs(m);
+        for (int t = 0; t < a.half; t++) {
+            double x = theta.x[t], sin_theta = std::sqrt((1 - x) * (1 + x));
+            double prev = 0, v = (m < 0 && k % 2) ? -1. : 1.;
+            for (int h = 1; h <= k; h++)
+                v *= sin_theta * std::sqrt((2. * h - 1) / (2 * h));
+            for (int l = k; l <= L; l++) {
+                double sm = std::sqrt(double(l * l - k * k));
+                if (l >= 1) {
+                    int idx = ids[l - std::max(k, 1)];
+                    size_t pos = size_t(idx) * a.half + t;
+                    a.d[pos] = v;
+                    a.pi[pos] = m * v / sin_theta;
+                    a.tau[pos] = (l * x * v - sm * prev) / sin_theta;
+                }
+                double next =
+                    ((2 * l + 1) * x * v - sm * prev) / std::sqrt(double((l + 1) * (l + 1) - k * k));
+                prev = v;
+                v = next;
+            }
+        }
+    }
+    return a;
+}
+struct Wave {
+    double j[2]{};
+    Z h[2]{}, g[2][2]{};
+};
+inline Wave wave(int l, int pol, double x) {
+    const Z I(0, 1);
+    double j = std::sph_bessel(l, x), y = std::sph_neumann(l, x);
+    Wave v;
+    if (pol == 0) {
+        v.j[0] = j;
+        v.h[0] = Z(j, y);
+    } else {
+        double dj = std::sph_bessel(l - 1, x) - l * j / x, dy = std::sph_neumann(l - 1, x) - l * y / x;
+        v.j[0] = dj;
+        v.h[0] = Z(dj, dy);
+        double a = std::sqrt(double(l * (l + 1))) / x;
+        v.j[1] = a * j;
+        v.h[1] = a * Z(j, y);
+    }
+    for (int i = 0; i <= pol; i++)
+        for (int h = 0; h <= pol; h++)
+            v.g[i][h] = .5 * I * (v.h[i] * v.j[h] + v.j[i] * v.h[h]);
+    return v;
+}
+inline Z mie(int l, int pol, double x, double n) {
+    double j = std::sph_bessel(l, x), dj = std::sph_bessel(l - 1, x) - l * j / x;
+    double y = std::sph_neumann(l, x), dy = std::sph_neumann(l - 1, x) - l * y / x;
+    double jn = std::sph_bessel(l, n * x), dn = std::sph_bessel(l - 1, n * x) - l * jn / (n * x);
+    double f = pol == 0 ? n : 1 / n;
+    return -(f * dn * j - jn * dj) / (f * dn * Z(j, y) - jn * Z(dj, dy));
+}

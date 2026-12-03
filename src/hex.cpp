@@ -1,0 +1,465 @@
+// Invariant imbedding of a homogeneous regular hexagonal prism, in units k=1.
+// Derived from the shell recursion of TransitionMatrices.jl (see accompanying MIT notice).
+#include "special.hpp"
+#ifdef WITH_CUDA
+#include "fast_cuda.hpp"
+#endif
+#include <chrono>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <sys/file.h>
+#include <unistd.h>
+namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+struct Geometry {
+    double side, apothem, halfheight, index;
+};
+// Composite quadrature. Put interfaces on panel boundaries and smooth the polar
+// endpoints where the arc on a sphere first meets a vertex or face of the solid.
+Grid panels(int count, std::vector<double> cuts, bool smooth) {
+    std::sort(cuts.begin(), cuts.end());
+    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+    int n = int(cuts.size()) - 1;
+    if (n < 1 || count < 2 * n)
+        throw std::runtime_error("too few quadrature nodes for panels");
+    int remaining = count - 2 * n, assigned = 0;
+    Grid g;
+    for (int j = 0; j < n; j++) {
+        int cumulative = std::lround(remaining * (cuts[j + 1] - cuts.front()) / (cuts.back() - cuts.front()));
+        int nodes = 2 + cumulative - assigned;
+        assigned = cumulative;
+        auto local = gauss(nodes, 0, 1);
+        double width = cuts[j + 1] - cuts[j];
+        for (int t = 0; t < nodes; t++) {
+            double u = local.x[t], jac = width;
+            if (smooth) {
+                jac *= .5 * M_PI * std::sin(M_PI * u);
+                u = std::pow(std::sin(.5 * M_PI * u), 2);
+            }
+            double x = cuts[j] + width * u;
+            g.x.push_back(x);
+            g.w.push_back(jac * local.w[t]);
+        }
+    }
+    return g;
+}
+Grid polar_grid(const Geometry &g, double r, int nt) {
+    std::vector<double> cuts{-1., 0.};
+    if (g.halfheight < r)
+        cuts.push_back(-g.halfheight / r);
+    for (double d : {g.side, g.apothem})
+        if (d < r)
+            cuts.push_back(-std::sqrt(std::max(0., 1 - d * d / (r * r))));
+    auto half = panels(nt / 2, cuts, true);
+    for (int j = nt / 2 - 1; j >= 0; j--) {
+        half.x.push_back(-half.x[j]);
+        half.w.push_back(half.w[j]);
+    }
+    return half;
+}
+// Material Fourier coefficients depend only on m'-m. Exploit the analytic arc length.
+std::vector<double> fourier(const Geometry &g, double r, const Grid &grid, int L) {
+    int half = grid.x.size() / 2;
+    std::vector<double> f(size_t(1 + 2 * L / 6) * half);
+    for (int t = 0; t < half; t++) {
+        double z = r * grid.x[t], rho = r * std::sqrt(1 - grid.x[t] * grid.x[t]), arc = 0;
+        if (std::abs(z) <= g.halfheight && rho < g.side)
+            arc = rho <= g.apothem ? M_PI / 6 : M_PI / 6 - std::acos(g.apothem / rho);
+        for (int q = 0; q <= 2 * L; q += 6)
+            f[size_t(q / 6) * half + t] = grid.w[t] * (q ? 2 * std::sin(q * arc) / q : 2 * arc);
+    }
+    return f;
+}
+// A vertical reflection maps (l,m,p) to (-1)^p (l,-m,p). In the
+// self-conjugate sectors m=0,3 mod 6, work in its orthonormal eigenbasis.
+struct Basis {
+    std::vector<Mode> ms;
+    std::vector<int> original, mirror;
+    int eigen;
+};
+Basis basis(const std::vector<Mode> &all, int eigen) {
+    Basis out{{}, {}, {}, eigen};
+    int offset = 0;
+    for (int i = 0; i < int(all.size()); i++) {
+        Mode v = all[i];
+        if (eigen && (v.m < 0 || (v.m == 0 && (v.pol ? -1 : 1) != eigen)))
+            continue;
+        out.original.push_back(i);
+        // Within each degree, consecutive m in this sector are six apart.
+        out.mirror.push_back(eigen ? i - 2 * v.m / 6 : i);
+        v.offset = offset;
+        offset += v.components();
+        out.ms.push_back(v);
+    }
+    return out;
+}
+inline double column_phase(const Basis &b, int j) { return b.eigen * (b.ms[j].pol ? -1. : 1.); }
+inline double pair_norm(const Basis &b, int i, int j) {
+    return b.eigen && ((b.ms[i].m == 0) != (b.ms[j].m == 0)) ? std::sqrt(2.) : 1.;
+}
+Matrix project(const Matrix &full, const Basis &b) {
+    Matrix part(b.ms.size());
+    for (int j = 0; j < part.n; j++)
+        for (int i = 0; i < part.n; i++) {
+            int r = b.original[i], c = b.original[j];
+            Z v = full(r, c);
+            if (b.ms[i].m && b.ms[j].m)
+                v += column_phase(b, j) * full(r, b.mirror[j]);
+            part(i, j) = pair_norm(b, i, j) * v;
+        }
+    return part;
+}
+void expand(Matrix &full, const Matrix &part, const Basis &b) {
+    for (int j = 0; j < part.n; j++)
+        for (int i = 0; i < part.n; i++) {
+            int r = b.original[i], c = b.original[j], rr = b.mirror[i], cc = b.mirror[j];
+            Z v = part(i, j) * ((r == rr) ? 1. : std::sqrt(.5)) * ((c == cc) ? 1. : std::sqrt(.5));
+            full(r, c) += v;
+            if (r != rr)
+                full(rr, c) += column_phase(b, i) * v;
+            if (c != cc)
+                full(r, cc) += column_phase(b, j) * v;
+            if (r != rr && c != cc)
+                full(rr, cc) += column_phase(b, i) * column_phase(b, j) * v;
+        }
+}
+// Assemble the material entries for a range of outgoing modes. A material
+// entry is diagonal in the local tangential/radial components, also after
+// projecting onto either vertical-mirror eigenbasis.
+template <class Consume>
+void material_rows(const Basis &bset, const Angular &a, const std::vector<double> &f,
+                   const std::vector<double> &norm, const Geometry &g, double r, double dr, int first,
+                   int last, Consume consume, bool symmetric = false) {
+    const auto &ms = bset.ms;
+    const int n = ms.size(), nt = a.half;
+    const Z I(0, 1);
+#pragma omp parallel for schedule(static)
+    for (int j = 0; j < n; j++)
+        for (int i = first; i < (symmetric ? std::min(last, j + 1) : last); i++) {
+            const auto row = ms[i], col = ms[j];
+            const double *fw = f.data() + size_t(std::abs(row.m - col.m) / 6) * nt;
+            int pi = bset.original[i] * nt, pj = bset.original[j] * nt;
+            double diag = 0, cross = 0, rad = 0;
+            // The second term is U(i,-j), with the incoming mirror phase.
+            int terms = (bset.eigen && row.m && col.m) ? 2 : 1;
+            for (int term = 0; term < terms; term++) {
+                if (term) {
+                    fw = f.data() + size_t((row.m + col.m) / 6) * nt;
+                    pj = bset.mirror[j] * nt;
+                }
+                double dd = 0, rr = 0, cc = 0;
+                if (row.pol == col.pol) {
+#pragma omp simd reduction(+ : dd, rr)
+                    for (int t = 0; t < nt; t++) {
+                        dd += fw[t] * (a.pi[pi + t] * a.pi[pj + t] + a.tau[pi + t] * a.tau[pj + t]);
+                        rr += fw[t] * a.d[pi + t] * a.d[pj + t];
+                    }
+                } else {
+#pragma omp simd reduction(+ : cc)
+                    for (int t = 0; t < nt; t++)
+                        cc += fw[t] * (a.pi[pi + t] * a.tau[pj + t] + a.tau[pi + t] * a.pi[pj + t]);
+                }
+                double sign = term ? column_phase(bset, j) : 1.;
+                diag += sign * dd;
+                rad += sign * rr;
+                cross += sign * cc;
+            }
+            double scale =
+                pair_norm(bset, i, j) * dr * r * r * (g.index * g.index - 1) * 6 / M_PI * norm[i] * norm[j];
+            Z u[2][2]{};
+            u[0][0] = scale * (row.pol == col.pol ? Z(diag) : ((row.pol == 0 ? -I : I) * cross));
+            if (row.pol && col.pol)
+                u[1][1] = scale * rad * std::sqrt(double(row.l * (row.l + 1)) * double(col.l * (col.l + 1))) /
+                          (g.index * g.index);
+            consume(i, j, u[0][0], u[1][1]);
+        }
+}
+
+#include "standing.hpp"
+
+// Let V=wU and let H,J be the block-diagonal outgoing and regular waves.
+// For all incident modes together, solve for X from
+//   (I - VG - i VH T H^t) X = VJ + VH T.
+// Then T_new = T (I + i H^t X) + i J^t X.
+// This is the Woodbury form of the two-solve layer update. Transposes are
+// bilinear (no complex conjugation). Only n right-hand sides are necessary.
+void action_layer(Matrix &T, const Basis &bset, const Geometry &g, const Angular &a,
+                  const std::vector<double> &f, const std::vector<double> &norm,
+                  const std::vector<Wave> &waves, double r, double dr) {
+    const auto &ms = bset.ms;
+    const int n = T.n, k = ms.back().offset + ms.back().components();
+    const Z I(0, 1);
+    Matrix rhs(k, n);
+    {
+        Matrix den(k);
+        // Keep VH and its product with T only for this strip of rows.
+        constexpr int tile = 384;
+        for (int first = 0; first < n; first += tile) {
+            int last = std::min(n, first + tile), base = ms[first].offset;
+            int rows = (last == n ? k : ms[last].offset) - base;
+            Matrix vh(rows, n), feedback(rows, n);
+            material_rows(bset, a, f, norm, g, r, dr, first, last, [&](int i, int j, Z tangential, Z radial) {
+                const auto row = ms[i], col = ms[j];
+                const auto &w = waves[j];
+                for (int h = 0; h < row.components(); h++) {
+                    int raw = row.offset + h;
+                    Z v = (h == 0 ? tangential : radial);
+                    if (h < col.components()) {
+                        rhs(raw, j) = v * w.j[h];
+                        vh(raw - base, j) = v * w.h[h];
+                    }
+                    for (int b = 0; b < col.components(); b++)
+                        den(raw, col.offset + b) = Z(i == j && h == b) - v * w.g[h][b];
+                }
+            });
+            product(vh, T, feedback, 1., 0.);
+#pragma omp parallel for schedule(static)
+            for (int j = 0; j < n; j++) {
+                const auto &w = waves[j];
+                int off = ms[j].offset;
+                for (int t = 0; t < rows; t++) {
+                    Z z = feedback(t, j);
+                    rhs(base + t, j) += z;
+                    for (int b = 0; b < ms[j].components(); b++)
+                        den(base + t, off + b) -= I * z * w.h[b];
+                }
+            }
+        }
+        solve(den, rhs, false);
+    }
+    Matrix outgoing(n), next(n);
+#pragma omp parallel for schedule(static)
+    for (int j = 0; j < n; j++)
+        for (int i = 0; i < n; i++) {
+            Z hx = 0, jx = 0;
+            for (int h = 0; h < ms[i].components(); h++) {
+                Z x = rhs(ms[i].offset + h, j);
+                hx += waves[i].h[h] * x;
+                jx += waves[i].j[h] * x;
+            }
+            outgoing(i, j) = Z(i == j) + I * hx;
+            next(i, j) = I * jx;
+        }
+    product(T, outgoing, next, 1., 1.);
+    T.a.swap(next.a);
+}
+void layer(Matrix &T, const Basis &bset, const Geometry &g, const Grid &theta, const Angular &a, int L,
+           double r, double dr, bool gpu) {
+    const auto &ms = bset.ms;
+    const Z I(0, 1);
+    const int n = T.n, k = ms.back().offset + ms.back().components();
+    const auto f = fourier(g, r, theta, L);
+    std::vector<Wave> waves(n);
+    std::vector<double> norm(n);
+    for (int i = 0; i < n; i++) {
+        waves[i] = wave(ms[i].l, ms[i].pol, r);
+        int l = ms[i].l;
+        norm[i] = std::sqrt((2. * l + 1) / (2. * l * (l + 1)));
+    }
+#ifdef WITH_CUDA
+    if (gpu && std::getenv("IITM_FAST_LAYERS") && !std::getenv("IITM_CUDA_REFERENCE")) {
+        std::vector<ShellMode> modes(n);
+        for (int i = 0; i < n; i++) {
+            const auto v = ms[i];
+            const auto &wave = waves[i];
+            auto &m = modes[i];
+            m.m = v.m;
+            m.pol = v.pol;
+            m.off = v.offset;
+            m.index = bset.original[i];
+            m.mirror = bset.mirror[i];
+            m.norm = norm[i];
+            m.angular_momentum = std::sqrt(double(v.l) * (v.l + 1));
+            const double hmax = std::max({1., std::abs(wave.h[0]), std::abs(wave.h[1])});
+            m.scale = std::ldexp(1., std::ilogb(hmax));
+            for (int h = 0; h < 2; h++) {
+                m.j[h] = wave.j[h] * m.scale;
+                m.hr[h] = wave.h[h].real() / m.scale;
+                m.hi[h] = wave.h[h].imag() / m.scale;
+                for (int c = 0; c < 2; c++) {
+                    m.gr[2 * h + c] = wave.g[h][c].real();
+                    m.gi[2 * h + c] = wave.g[h][c].imag();
+                }
+            }
+        }
+        cuda_shell_action(T, modes, k, bset.eigen, a.pi, a.tau, a.d, f, a.half,
+                          dr * r * r * (g.index * g.index - 1) * 6 / M_PI, 1. / (g.index * g.index));
+        return;
+    }
+#endif
+    if (!gpu && !std::getenv("IITM_FULL_Q")) {
+        action_layer(T, bset, g, a, f, norm, waves, r, dr);
+        return;
+    }
+    Matrix q(k);
+    {
+        Matrix den(k);
+        material_rows(bset, a, f, norm, g, r, dr, 0, n, [&](int i, int j, Z tangential, Z radial) {
+            const auto row = ms[i], col = ms[j];
+            for (int h = 0; h < row.components(); h++)
+                for (int b = 0; b < col.components(); b++) {
+                    Z v = (h == 0 ? tangential : radial);
+                    q(row.offset + h, col.offset + b) = (h == b ? v : Z{});
+                    den(row.offset + h, col.offset + b) = Z(i == j && h == b) - v * waves[j].g[h][b];
+                }
+        });
+        solve(den, q, gpu); // q=(1-dr*U*G)^(-1) dr*U. G is applied in 1x1 / 2x2 blocks above.
+    }
+    Matrix jj(n), jh(n), hj(n), hh(n);
+#pragma omp parallel for schedule(static)
+    for (int j = 0; j < n; j++)
+        for (int i = 0; i < n; i++) {
+            const auto &a = waves[i];
+            const auto &b = waves[j];
+            Z vjj = 0, vjh = 0, vhj = 0, vhh = 0;
+            for (int h = 0; h < ms[i].components(); h++)
+                for (int z = 0; z < ms[j].components(); z++) {
+                    Z v = I * q(ms[i].offset + h, ms[j].offset + z);
+                    vjj += a.j[h] * v * b.j[z];
+                    vjh += a.j[h] * v * b.h[z];
+                    vhj += a.h[h] * v * b.j[z];
+                    vhh += a.h[h] * v * b.h[z];
+                }
+            jj(i, j) = vjj;
+            jh(i, j) = vjh + Z(i == j);
+            hj(i, j) = vhj + Z(i == j);
+            hh(i, j) = vhh;
+        }
+    std::vector<Z>().swap(q.a);
+#ifdef WITH_CUDA
+    if (gpu) {
+        cuda_update(T, hh, jh, hj, jj);
+        return;
+    }
+#endif
+    Matrix den(n);
+    for (int i = 0; i < n; i++)
+        den(i, i) = 1.;
+    product(T, hh, den, -1., 1.);
+    std::vector<Z>().swap(hh.a);
+    solve(den, T, gpu);
+    product(jh, T, den, 1., 0.);
+    product(den, hj, jj, 1., 1.);
+    T.a.swap(jj.a);
+}
+struct FileLock {
+    int fd;
+    explicit FileLock(const fs::path &p) {
+        fd = open(p.c_str(), O_RDWR | O_CREAT, 0644);
+        if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB))
+            throw std::runtime_error("sector already locked or unavailable");
+    }
+    ~FileLock() { close(fd); }
+};
+int main(int argc, char **argv) try {
+    if (argc != 12 && argc != 13)
+        throw std::runtime_error(
+            "usage: ka index aspect L Nr Ntheta sector parity cpu|cuda folder stop_after_layer [fitted]");
+    double ka = std::stod(argv[1]), ri = std::stod(argv[2]), aspect = std::stod(argv[3]);
+    int L = std::stoi(argv[4]), nr = std::stoi(argv[5]), nt = std::stoi(argv[6]);
+    int sector = std::stoi(argv[7]), parity = std::stoi(argv[8]), stop = std::stoi(argv[11]);
+    std::string backend = argv[9];
+    if (!(ka > 0 && ri > 0 && aspect > 0 && std::isfinite(ka + ri + aspect)) || L < 1 || L > 256 || nr < 1 ||
+        nt < 2 || nt % 2 || sector < 0 || sector > 5 || parity < 0 || parity > 1 ||
+        (backend != "cpu" && backend != "cuda") || stop < 1)
+        throw std::runtime_error("invalid parameters");
+    bool fitted = argc == 13;
+    if (fitted && std::string(argv[12]) != "fitted")
+        throw std::runtime_error("unknown quadrature");
+    auto ms = modes(L, sector, parity);
+    int n = int(ms.size());
+    fs::path dir = argv[10];
+    fs::create_directories(dir);
+    const std::string id = "s" + std::to_string(sector) + "p" + std::to_string(parity);
+    FileLock lock(dir / (id + ".lock"));
+    std::ostringstream key;
+    key << std::setprecision(17) << (fitted ? "IITMHEX2 " : "IITMHEX1 ") << ka << ' ' << ri << ' ' << aspect
+        << ' ' << L << ' ' << nr << ' ' << nt << ' ' << sector << ' ' << parity << ' ' << n;
+    double flat = ka * std::cbrt(4 * M_PI / (3 * (std::sqrt(3.) / 2) * aspect));
+    Geometry g{flat / std::sqrt(3.), flat / 2, flat * aspect / 2, ri};
+    double rmin = std::min(g.halfheight, g.apothem);
+    Grid radii = gauss(nr, rmin, std::hypot(g.side, g.halfheight)), theta = gauss(nt, -1, 1);
+    if (fitted) {
+        double hi = std::hypot(g.side, g.halfheight);
+        std::vector<double> cuts{rmin, hi};
+        for (double r : {g.side, g.halfheight, std::hypot(g.apothem, g.halfheight)})
+            if (r > rmin && r < hi)
+                cuts.push_back(r);
+        radii = panels(nr, cuts, false);
+    }
+    auto tab = angular(ms, theta);
+    Matrix T(n);
+    int done = 0;
+    fs::path file = dir / (id + ".bin"), temp = dir / (id + ".tmp");
+    if (fs::exists(file)) {
+        std::ifstream in(file, std::ios::binary);
+        std::string header, s;
+        std::getline(in, header);
+        std::getline(in, s);
+        done = std::stoi(s);
+        if (header != key.str() || done < 0 || done > nr ||
+            !in.read(reinterpret_cast<char *>(T.a.data()), T.a.size() * sizeof(Z)) || in.peek() != EOF)
+            throw std::runtime_error("incompatible or incomplete checkpoint " + file.string());
+    } else
+        for (int i = 0; i < n; i++)
+            T(i, i) = mie(ms[i].l, ms[i].pol, rmin, ri);
+    bool split = (sector == 0 || sector == 3) && !std::getenv("IITM_FULL_SECTORS");
+    auto first = basis(ms, split ? 1 : 0), second = split ? basis(ms, -1) : Basis{};
+    Matrix plus(split ? project(T, first) : Matrix(0)), minus(split ? project(T, second) : Matrix(0));
+    if (split)
+        std::vector<Z>().swap(T.a);
+    const bool standing = backend == "cpu" && std::getenv("IITM_FAST_LAYERS") &&
+                          !std::getenv("IITM_FULL_Q") && !std::getenv("IITM_COMPLEX_ACTION");
+    StandingBlock first_chart, second_chart;
+    for (int rad = done; rad < std::min(nr, stop); rad++) {
+        auto tic = Clock::now();
+        if (fitted) {
+            theta = polar_grid(g, radii.x[rad], nt);
+            tab = angular(ms, theta);
+        }
+        auto advance = [&](Matrix &part, const Basis &b, StandingBlock &chart) {
+            if (standing && part.n) {
+                chart.advance(part, b, g, theta, tab, L, radii.x[rad], radii.w[rad]);
+                if ((rad + 1) % 8 == 0 || rad + 1 == std::min(nr, stop))
+                    chart.finish(part, b);
+                else
+                    return;
+            } else if (part.n)
+                layer(part, b, g, theta, tab, L, radii.x[rad], radii.w[rad], backend == "cuda");
+            for (Z v : part.a)
+                if (!std::isfinite(v.real()) || !std::isfinite(v.imag()))
+                    throw std::runtime_error("nonfinite layer");
+        };
+        if (split) {
+            advance(plus, first, first_chart);
+            advance(minus, second, second_chart);
+        } else
+            advance(T, first, first_chart);
+        if ((rad + 1) % 8 == 0 || rad + 1 == std::min(nr, stop)) {
+            if (split) {
+                T = Matrix(n);
+                expand(T, plus, first);
+                expand(T, minus, second);
+            }
+            std::ofstream out(temp, std::ios::binary);
+            out << key.str() << '\n' << rad + 1 << '\n';
+            out.write(reinterpret_cast<const char *>(T.a.data()), T.a.size() * sizeof(Z));
+            out.close();
+            if (!out)
+                throw std::runtime_error("checkpoint write failed");
+            fs::rename(temp, file);
+            if (split)
+                std::vector<Z>().swap(T.a);
+        }
+        std::cout << id << " layer " << rad + 1 << "/" << nr << " seconds "
+                  << std::chrono::duration<double>(Clock::now() - tic).count() << std::endl;
+    }
+    return 0;
+} catch (const std::exception &e) {
+    std::cerr << e.what() << std::endl;
+    return 1;
+}

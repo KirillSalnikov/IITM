@@ -1,0 +1,48 @@
+{
+  "ka": 80,
+  "index": 1.3116,
+  "wavelength_um": 0.532,
+  "height_um": 15.99270632431556,
+  "flat_um": 9.69506296648493,
+  "corner_diameter_um": 11.194894427020893,
+  "iitm_grid": [
+    147,
+    960,
+    896
+  ],
+  "iitm_M11_units": "um^2/sr",
+  "mbs_commit": "c0c2d5ecac57adc6ef58637cbf178203a1a646ef",
+  "mbs_fullauto_tolerance": 0.01,
+  "mbs_coherent": true,
+  "mbs_snapshot": "5b810669ad59862c",
+  "mbs_file": "mueller_evaluated.dat",
+  "order": 147,
+  "mbs_stage": "pilot",
+  "angles": 65,
+  "maxima": {
+    "M11": {
+      "percent": 37.252345139950464,
+      "angle_deg": 154.6341463414634
+    },
+    "M12": {
+      "percent": 8.508587785765137,
+      "angle_deg": 154.6341463414634
+    },
+    "M22": {
+      "percent": 17.785054342745795,
+      "angle_deg": 106.82926829268293
+    },
+    "M33": {
+      "percent": 23.779447422982564,
+      "angle_deg": 143.41463414634146
+    },
+    "M34": {
+      "percent": 13.889972450928468,
+      "angle_deg": 129.3658536585366
+    },
+    "M44": {
+      "percent": 40.61950832145568,
+      "angle_deg": 151.8048780487805
+    }
+  }
+}
