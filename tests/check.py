@@ -13,6 +13,7 @@ def sector(folder, sector, parity, stop, split, full_q=False, fast=False):
     env = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
     if fast:
         env["IITM_FAST_LAYERS"] = "1"
+        env["IITM_RHS_TILE"] = "3"  # Exercise short final tiles and both checkpoint charts.
     else:
         env.pop("IITM_FAST_LAYERS", None)
     if full_q:

@@ -253,10 +253,9 @@ void layer(Matrix &T, const Basis &bset, const Geometry &g, const Grid &theta, c
     const Z I(0, 1);
     const int n = T.n, k = ms.back().offset + ms.back().components();
     const auto f = fourier(g, r, theta, L);
-    std::vector<Wave> waves(n);
+    auto waves = modal_waves(ms, r);
     std::vector<double> norm(n);
     for (int i = 0; i < n; i++) {
-        waves[i] = wave(ms[i].l, ms[i].pol, r);
         int l = ms[i].l;
         norm[i] = std::sqrt((2. * l + 1) / (2. * l * (l + 1)));
     }
@@ -363,10 +362,13 @@ int main(int argc, char **argv) try {
     int L = std::stoi(argv[4]), nr = std::stoi(argv[5]), nt = std::stoi(argv[6]);
     int sector = std::stoi(argv[7]), parity = std::stoi(argv[8]), stop = std::stoi(argv[11]);
     std::string backend = argv[9];
-    if (!(ka > 0 && ri > 0 && aspect > 0 && std::isfinite(ka + ri + aspect)) || L < 1 || L > 256 || nr < 1 ||
+    if (!(ka > 0 && ri > 0 && aspect > 0 && std::isfinite(ka + ri + aspect)) || L < 1 || L > 368 || nr < 1 ||
         nt < 2 || nt % 2 || sector < 0 || sector > 5 || parity < 0 || parity > 1 ||
         (backend != "cpu" && backend != "cuda") || stop < 1)
         throw std::runtime_error("invalid parameters");
+    if (L > 256 && (!std::getenv("IITM_FAST_LAYERS") || std::getenv("IITM_CUDA_REFERENCE") ||
+                    std::getenv("IITM_FULL_Q") || std::getenv("IITM_COMPLEX_ACTION")))
+        throw std::invalid_argument("large orders require --fast-layers");
     bool fitted = argc == 13;
     if (fitted && std::string(argv[12]) != "fitted")
         throw std::runtime_error("unknown quadrature");
@@ -382,7 +384,7 @@ int main(int argc, char **argv) try {
     double flat = ka * std::cbrt(4 * M_PI / (3 * (std::sqrt(3.) / 2) * aspect));
     Geometry g{flat / std::sqrt(3.), flat / 2, flat * aspect / 2, ri};
     double rmin = std::min(g.halfheight, g.apothem);
-    Grid radii = gauss(nr, rmin, std::hypot(g.side, g.halfheight)), theta = gauss(nt, -1, 1);
+    Grid radii, theta;
     if (fitted) {
         double hi = std::hypot(g.side, g.halfheight);
         std::vector<double> cuts{rmin, hi};
@@ -390,8 +392,11 @@ int main(int argc, char **argv) try {
             if (r > rmin && r < hi)
                 cuts.push_back(r);
         radii = panels(nr, cuts, false);
+    } else {
+        radii = gauss(nr, rmin, std::hypot(g.side, g.halfheight));
+        theta = gauss(nt, -1, 1);
     }
-    auto tab = angular(ms, theta);
+    Angular tab = fitted ? Angular{} : angular(ms, theta);
     Matrix T(n);
     int done = 0;
     fs::path file = dir / (id + ".bin"), temp = dir / (id + ".tmp");
@@ -404,9 +409,14 @@ int main(int argc, char **argv) try {
         if (header != key.str() || done < 0 || done > nr ||
             !in.read(reinterpret_cast<char *>(T.a.data()), T.a.size() * sizeof(Z)) || in.peek() != EOF)
             throw std::runtime_error("incompatible or incomplete checkpoint " + file.string());
-    } else
+    } else {
+        std::vector<std::array<Z, 2>> core(L + 1);
+        for (int l = 1; l <= L; ++l)
+            for (int pol = 0; pol < 2; ++pol)
+                core[l][pol] = mie(l, pol, rmin, ri);
         for (int i = 0; i < n; i++)
-            T(i, i) = mie(ms[i].l, ms[i].pol, rmin, ri);
+            T(i, i) = core[ms[i].l][ms[i].pol];
+    }
     bool split = (sector == 0 || sector == 3) && !std::getenv("IITM_FULL_SECTORS");
     auto first = basis(ms, split ? 1 : 0), second = split ? basis(ms, -1) : Basis{};
     Matrix plus(split ? project(T, first) : Matrix(0)), minus(split ? project(T, second) : Matrix(0));
@@ -415,6 +425,10 @@ int main(int argc, char **argv) try {
     const bool standing = backend == "cpu" && std::getenv("IITM_FAST_LAYERS") &&
                           !std::getenv("IITM_FULL_Q") && !std::getenv("IITM_COMPLEX_ACTION");
     StandingBlock first_chart, second_chart;
+    const char *period = std::getenv("IITM_CHECKPOINT_EVERY");
+    const int checkpoint_every = period ? std::stoi(period) : 8;
+    if (checkpoint_every < 1)
+        throw std::invalid_argument("checkpoint interval must be positive");
     for (int rad = done; rad < std::min(nr, stop); rad++) {
         auto tic = Clock::now();
         if (fitted) {
@@ -424,7 +438,7 @@ int main(int argc, char **argv) try {
         auto advance = [&](Matrix &part, const Basis &b, StandingBlock &chart) {
             if (standing && part.n) {
                 chart.advance(part, b, g, theta, tab, L, radii.x[rad], radii.w[rad]);
-                if ((rad + 1) % 8 == 0 || rad + 1 == std::min(nr, stop))
+                if ((rad + 1) % checkpoint_every == 0 || rad + 1 == std::min(nr, stop))
                     chart.finish(part, b);
                 else
                     return;
@@ -439,7 +453,7 @@ int main(int argc, char **argv) try {
             advance(minus, second, second_chart);
         } else
             advance(T, first, first_chart);
-        if ((rad + 1) % 8 == 0 || rad + 1 == std::min(nr, stop)) {
+        if ((rad + 1) % checkpoint_every == 0 || rad + 1 == std::min(nr, stop)) {
             if (split) {
                 T = Matrix(n);
                 expand(T, plus, first);

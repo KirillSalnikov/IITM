@@ -17,6 +17,11 @@ template <class T> struct Buffer {
     T *p = nullptr;
     size_t cap = 0;
     ~Buffer() { cudaFree(p); }
+    void release() {
+        CHECK(cudaFree(p));
+        p = nullptr;
+        cap = 0;
+    }
     void reserve(size_t n) {
         if (n <= cap)
             return;
@@ -184,12 +189,12 @@ __global__ void scaled_input(const C *input, F *out, const ShellMode *modes, int
     double s = modes[ij % n].scale, ss = modes[ij / n].scale;
     out[ij] = fc(input[ij].x * s * ss, input[ij].y * s * ss);
 }
-__global__ void dress(F *den, F *rhs, const F *feedback, const ShellMode *modes, int k, int n) {
+__global__ void dress(F *den, F *rhs, const F *feedback, const ShellMode *modes, int k, int n, int first = 0) {
     int ij = blockIdx.x * blockDim.x + threadIdx.x;
     if (ij >= k * n)
         return;
     int row = ij % k, j = ij / k;
-    const auto &m = modes[j];
+    const auto &m = modes[first + j];
     F v = feedback[ij];
     rhs[ij] = add(rhs[ij], v);
     for (int c = 0; c <= m.pol; c++) {
@@ -197,9 +202,9 @@ __global__ void dress(F *den, F *rhs, const F *feedback, const ShellMode *modes,
         den[id] = sub(den[id], times_i(mul(v, fc(m.hr[c], m.hi[c]))));
     }
 }
-__global__ void contract(const F *x, F *hj, F *jj, const ShellMode *modes, int k, int n) {
+__global__ void contract(const F *x, F *hj, F *jj, const ShellMode *modes, int k, int n, int columns) {
     int ij = blockIdx.x * blockDim.x + threadIdx.x;
-    if (ij >= n * n)
+    if (ij >= n * columns)
         return;
     int i = ij % n, j = ij / n;
     const auto &m = modes[i];
@@ -233,6 +238,86 @@ struct ShellStorage {
         CHECK(cublasCgemm(device().blas, CUBLAS_OP_N, CUBLAS_OP_N, m, n, k, &x, a, m, b, k, &y, c, m));
     }
 };
+// Keep one LU on the GPU. Stage the initial and dressed RHS in host RAM.
+void tiled_shell(ShellStorage &s, Matrix &t, const std::vector<ShellMode> &modes, int k,
+                 int eigen, int nt, double material, double inv_eps, int tile) {
+    auto &d = device();
+    const int n = t.n;
+    tile = std::min(tile, n);
+    const size_t kn = size_t(k) * n, nn = size_t(n) * n;
+    std::vector<F> rhs(kn), panel(size_t(n) * tile);
+    s.rhs.reserve(kn);
+    s.vh.reserve(kn);
+    assemble<<<(size_t(n) * (n + 1) / 2 + 3) / 4, 128>>>(
+        s.modes.p, n, k, eigen, s.pi.p, s.tau.p, s.angular.p, s.f.p, nt, material, inv_eps,
+        s.den.p, s.rhs.p, s.vh.p);
+    CHECK(cudaGetLastError());
+    CHECK(cudaMemcpy(rhs.data(), s.rhs.p, kn * sizeof(F), cudaMemcpyDeviceToHost));
+    s.rhs.release();
+    auto upload_scaled = [&]() {
+        s.t.reserve(nn);
+        for (int first = 0; first < n; first += tile) {
+            int count = std::min(tile, n - first);
+#pragma omp parallel for schedule(static)
+            for (int j = 0; j < count; ++j)
+                for (int i = 0; i < n; ++i) {
+                    Z z = t(i, first + j) * modes[i].scale * modes[first + j].scale;
+                    panel[size_t(j) * n + i] = make_cuFloatComplex(z.real(), z.imag());
+                }
+            CHECK(cudaMemcpy(s.t.p + size_t(first) * n, panel.data(), size_t(count) * n * sizeof(F),
+                             cudaMemcpyHostToDevice));
+        }
+    };
+    upload_scaled();
+    s.rhs.reserve(size_t(k) * tile);
+    s.feedback.reserve(size_t(k) * tile);
+    for (int first = 0; first < n; first += tile) {
+        int count = std::min(tile, n - first);
+        size_t bytes = size_t(k) * count * sizeof(F);
+        F *host = rhs.data() + size_t(first) * k;
+        CHECK(cudaMemcpy(s.rhs.p, host, bytes, cudaMemcpyHostToDevice));
+        s.gemm(k, count, n, s.vh.p, s.t.p + size_t(first) * n, s.feedback.p, 0);
+        dress<<<(k * count + 255) / 256, 256>>>(s.den.p, s.rhs.p, s.feedback.p, s.modes.p, k, count, first);
+        CHECK(cudaGetLastError());
+        CHECK(cudaMemcpy(host, s.rhs.p, bytes, cudaMemcpyDeviceToHost));
+    }
+    s.vh.release();
+    int lwork = 0;
+    CHECK(cusolverDnCgetrf_bufferSize(d.solver, k, k, s.den.p, k, &lwork));
+    size_t free_bytes, total_bytes;
+    CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    const bool reload = free_bytes < size_t(lwork) * sizeof(F) + (size_t(512) << 20);
+    if (reload)
+        s.t.release();
+    s.work.reserve(lwork);
+    d.piv.reserve(k);
+    CHECK(cusolverDnCgetrf(d.solver, k, k, s.den.p, k, s.work.p, d.piv.p, d.info.p));
+    d.check_info();
+    s.work.release();
+    if (reload)
+        upload_scaled();
+    s.vh.reserve(size_t(n) * tile);
+    for (int first = 0; first < n; first += tile) {
+        int count = std::min(tile, n - first);
+        CHECK(cudaMemcpy(s.rhs.p, rhs.data() + size_t(first) * k, size_t(count) * k * sizeof(F),
+                         cudaMemcpyHostToDevice));
+        CHECK(cusolverDnCgetrs(d.solver, CUBLAS_OP_N, k, count, s.den.p, k, d.piv.p, s.rhs.p, k, d.info.p));
+        d.check_info();
+        contract<<<(n * count + 255) / 256, 256>>>(s.rhs.p, s.vh.p, s.feedback.p, s.modes.p, k, n, count);
+        CHECK(cudaGetLastError());
+        s.gemm(n, count, n, s.t.p, s.vh.p, s.feedback.p, 1);
+        CHECK(cudaMemcpy(panel.data(), s.feedback.p, size_t(count) * n * sizeof(F), cudaMemcpyDeviceToHost));
+#pragma omp parallel for schedule(static)
+        for (int j = 0; j < count; ++j)
+            for (int i = 0; i < n; ++i) {
+                F z = panel[size_t(j) * n + i];
+                t(i, first + j) += Z(z.x, z.y) * ((1. / modes[i].scale) / modes[first + j].scale);
+            }
+    }
+    // The following layer needs two full assembly buffers again.
+    s.t.release();
+    s.feedback.release();
+}
 } // namespace
 void cuda_shell_action(Matrix &t, const std::vector<ShellMode> &modes, int k, int eigen,
                        const std::vector<double> &pi, const std::vector<double> &tau,
@@ -247,6 +332,14 @@ void cuda_shell_action(Matrix &t, const std::vector<ShellMode> &modes, int k, in
     upload_array(s.angular, angular);
     upload_array(s.f, f);
     s.den.reserve(size_t(k) * k);
+    const char *tile_setting = std::getenv("IITM_CUDA_TILE");
+    if (tile_setting || n > 16000) {
+        const int tile = tile_setting ? std::stoi(tile_setting) : 256;
+        if (tile < 1)
+            throw std::invalid_argument("IITM_CUDA_TILE must be positive");
+        tiled_shell(s, t, modes, k, eigen, nt, material, inv_eps, tile);
+        return;
+    }
     s.rhs.reserve(size_t(k) * n);
     s.vh.reserve(size_t(k) * n);
     s.feedback.reserve(size_t(k) * n);
@@ -266,7 +359,7 @@ void cuda_shell_action(Matrix &t, const std::vector<ShellMode> &modes, int k, in
     d.check_info();
     CHECK(cusolverDnCgetrs(d.solver, CUBLAS_OP_N, k, n, s.den.p, k, d.piv.p, s.rhs.p, k, d.info.p));
     d.check_info();
-    contract<<<(n * n + 255) / 256, 256>>>(s.rhs.p, s.vh.p, s.feedback.p, s.modes.p, k, n);
+    contract<<<(n * n + 255) / 256, 256>>>(s.rhs.p, s.vh.p, s.feedback.p, s.modes.p, k, n, n);
     s.gemm(n, n, n, s.t.p, s.vh.p, s.feedback.p, 1);
     accumulate<<<(n * n + 255) / 256, 256>>>(d.a.p, s.feedback.p, s.modes.p, n);
     CHECK(cudaGetLastError());

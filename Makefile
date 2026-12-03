@@ -38,7 +38,7 @@ $(BUILD)/iitm_hex_cuda: $(CORE) $(HEADERS) src/fast_cuda.hpp $(BUILD)/dense_cuda
 	$(CXX) $(COMMON) -DWITH_CUDA $(CORE) $(BUILD)/dense_cuda.o $(OPENBLAS) -lcusolver -lcublas -lcudart -o $@
 
 $(BUILD)/dense_cuda.o: src/dense_cuda.cu src/fast_cuda.hpp src/dense.hpp | $(BUILD)
-	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -c $< -o $@
+	$(NVCC) -O3 -Xcompiler=-fopenmp -std=c++17 -arch=$(ARCH) -c $< -o $@
 
 check: $(BUILD)/iitm_hex_cpu $(BUILD)/compact_so3
 	OPENBLAS_NUM_THREADS=1 python3 tests/check.py

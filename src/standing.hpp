@@ -3,12 +3,15 @@
 // outgoing-wave solver. All transposes below are ordinary transposes.
 #ifdef SCIPY_BLAS
 #define dgemm_ scipy_dgemm_
-#define dgesv_ scipy_dgesv_
+#define dgetrf_ scipy_dgetrf_
+#define dgetrs_ scipy_dgetrs_
 #endif
 extern "C" void dgemm_(const char *, const char *, const int *, const int *, const int *, const double *,
                        const double *, const int *, const double *, const int *, const double *, double *,
                        const int *);
-extern "C" void dgesv_(const int *, const int *, double *, const int *, int *, double *, const int *, int *);
+extern "C" void dgetrf_(const int *, const int *, double *, const int *, int *, int *);
+extern "C" void dgetrs_(const char *, const int *, const int *, const double *, const int *, const int *,
+                         double *, const int *, int *);
 struct RealArray {
     int rows = 0, cols = 0;
     std::vector<double> data;
@@ -84,34 +87,36 @@ struct StandingBlock {
                 den(j, i) = a + (ib / scale[i]) / scale[i];
                 rhs(j, i) = -ib;
             }
+        regular = RealArray();
+        irregular = RealArray();
         solve(den, rhs, false);
+        t.a.resize(size_t(n) * n);
 #pragma omp parallel for schedule(static)
         for (int j = 0; j < n; j++)
             for (int i = 0; i < n; i++)
                 t(i, j) =
                     (phase(b.ms[i].pol) * rhs(j, i) * std::conj(phase(b.ms[j].pol)) / scale[i]) / scale[j];
         scale.clear();
-        regular = RealArray();
-        irregular = RealArray();
     }
-    void advance(const Matrix &t, const Basis &b, const Geometry &g, const Grid &theta, const Angular &a,
+    void advance(Matrix &t, const Basis &b, const Geometry &g, const Grid &theta, const Angular &a,
                  int L, double r, double dr) {
         const auto &ms = b.ms;
         int n = t.n;
-        std::vector<Wave> waves(n);
+        auto waves = modal_waves(ms, r);
         std::vector<double> norm(n);
         std::vector<int> electric, position(n, -1);
         for (int i = 0; i < n; i++) {
             int l = ms[i].l;
-            waves[i] = wave(l, ms[i].pol, r);
             norm[i] = std::sqrt((2. * l + 1) / (2. * l * (l + 1)));
             if (ms[i].pol) {
                 position[i] = electric.size();
                 electric.push_back(i);
             }
         }
-        if (scale.empty())
+        if (scale.empty()) {
             start(t, b, waves);
+            std::vector<Z>().swap(t.a);
+        }
         int q = electric.size();
         auto f = fourier(g, r, theta, L);
         RealArray vt(n, n), vr(q, q);
@@ -130,21 +135,10 @@ struct StandingBlock {
             const auto &w = waves[electric[a]];
             c[a] = .5 * (w.j[0] * w.h[1].imag() - w.h[0].imag() * w.j[1]);
         }
-        int columns = regular.cols;
-        RealArray ft(n, columns), fr(q, columns), xt(n, columns), xr(q, columns);
-#pragma omp parallel for schedule(static)
-        for (int j = 0; j < columns; j++)
-            for (int i = 0; i < n; i++) {
-                const auto &w = waves[i];
-                double p = regular(i, j), v = irregular(i, j);
-                ft(i, j) = (w.j[0] * scale[i]) * p + (w.h[0].imag() / scale[i]) * v;
-                if (ms[i].pol)
-                    fr(position[i], j) = (w.j[1] * scale[i]) * p + (w.h[1].imag() / scale[i]) * v;
-            }
-        real_product(vt, ft, xt);
-        ft = RealArray();
+        RealArray den(q, q), coupling(n, q);
+        std::vector<int> piv(q);
         if (q) {
-            RealArray cnn(q, q), den(q, q), coupling(n, q);
+            RealArray cnn(q, q);
 #pragma omp parallel for schedule(static)
             for (int j = 0; j < q; j++) {
                 for (int i = 0; i < n; i++)
@@ -152,29 +146,53 @@ struct StandingBlock {
                 for (int i = 0; i < q; i++)
                     cnn(i, j) = c[i] * coupling(electric[i], j);
             }
-            vt = RealArray();
-#pragma omp parallel for schedule(static)
-            for (int j = 0; j < columns; j++)
-                for (int i = 0; i < q; i++)
-                    fr(i, j) -= c[i] * xt(electric[i], j);
-            real_product(vr, fr, xr);
             real_product(vr, cnn, den);
             for (int i = 0; i < q; i++)
                 den(i, i) += 1;
             int info = 0;
-            std::vector<int> piv(q);
-            dgesv_(&q, &columns, den.data.data(), &q, piv.data(), xr.data.data(), &q, &info);
+            dgetrf_(&q, &q, den.data.data(), &q, piv.data(), &info);
             if (info)
-                throw std::runtime_error("standing radial solve failed");
-            real_product(coupling, xr, xt, 1.);
+                throw std::runtime_error("standing radial factorization failed");
         }
+        // Independent incident columns share the same shell and radial factors.
+        const char *setting = std::getenv("IITM_RHS_TILE");
+        const int tile = setting ? std::stoi(setting) : (n > 8192 ? 512 : regular.cols);
+        if (tile < 1)
+            throw std::invalid_argument("IITM_RHS_TILE must be positive");
+        for (int first = 0; first < regular.cols; ) {
+            int columns = std::min(tile, regular.cols - first);
+            RealArray ft(n, columns), fr(q, columns), xt(n, columns), xr(q, columns);
 #pragma omp parallel for schedule(static)
-        for (int j = 0; j < columns; j++)
-            for (int i = 0; i < n; i++) {
-                const auto &w = waves[i];
-                double x = xt(i, j), y = ms[i].pol ? xr(position[i], j) : 0.;
-                regular(i, j) += (w.h[0].imag() * x + w.h[1].imag() * y) / scale[i];
-                irregular(i, j) -= (w.j[0] * x + w.j[1] * y) * scale[i];
+            for (int j = 0; j < columns; j++)
+                for (int i = 0; i < n; i++) {
+                    const auto &w = waves[i];
+                    double p = regular(i, first + j), v = irregular(i, first + j);
+                    ft(i, j) = (w.j[0] * scale[i]) * p + (w.h[0].imag() / scale[i]) * v;
+                    if (ms[i].pol)
+                        fr(position[i], j) = (w.j[1] * scale[i]) * p + (w.h[1].imag() / scale[i]) * v;
+                }
+            real_product(vt, ft, xt);
+            if (q) {
+#pragma omp parallel for schedule(static)
+                for (int j = 0; j < columns; j++)
+                    for (int i = 0; i < q; i++)
+                        fr(i, j) -= c[i] * xt(electric[i], j);
+                real_product(vr, fr, xr);
+                int info = 0;
+                dgetrs_("N", &q, &columns, den.data.data(), &q, piv.data(), xr.data.data(), &q, &info);
+                if (info)
+                    throw std::runtime_error("standing radial solve failed");
+                real_product(coupling, xr, xt, 1.);
             }
+#pragma omp parallel for schedule(static)
+            for (int j = 0; j < columns; j++)
+                for (int i = 0; i < n; i++) {
+                    const auto &w = waves[i];
+                    double x = xt(i, j), y = ms[i].pol ? xr(position[i], j) : 0.;
+                    regular(i, first + j) += (w.h[0].imag() * x + w.h[1].imag() * y) / scale[i];
+                    irregular(i, first + j) -= (w.j[0] * x + w.j[1] * y) * scale[i];
+                }
+            first += columns;
+        }
     }
 };

@@ -1,6 +1,7 @@
 """Run independent hexagonal IITM blocks and analytically average their Mueller matrix."""
 
 import argparse
+import copy
 import concurrent.futures
 import tempfile
 import shutil
@@ -62,7 +63,17 @@ def checkpoint(folder, key, case, args):
     return done
 
 
-def execute(folder, case, key, stop, backend, threads, args, fitted=True):
+def idle_block(folder, key):
+    # A standalone worker can be finishing a packet on the same grid.
+    with (folder / f"s{key[0]}p{key[1]}.lock").open("a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
+
+
+def execute(folder, case, key, stop, backend, threads, args, fitted=True, cuda_tile=None):
     folder.mkdir(exist_ok=True, parents=True)
     exe = bin_dir / ("iitm_hex_cpu" if backend == "cpu" else "iitm_hex_cuda")
     cmd = [
@@ -79,12 +90,15 @@ def execute(folder, case, key, stop, backend, threads, args, fitted=True):
         OMP_NUM_THREADS=str(threads),
         OMP_WAIT_POLICY="PASSIVE",
     )
+    environment["IITM_CHECKPOINT_EVERY"] = str(getattr(args, "checkpoint_every", 8))
     if getattr(args, "fast_layers", False):
         environment["IITM_FAST_LAYERS"] = "1"
         if backend == "cpu" and (folder / f"s{key[0]}p{key[1]}.cuda.log").exists():
             environment["IITM_COMPLEX_STANDING"] = "1"
     else:
         environment.pop("IITM_FAST_LAYERS", None)
+    if cuda_tile is not None and backend == "cuda":
+        environment["IITM_CUDA_TILE"] = str(cuda_tile)
     with (folder / f"s{key[0]}p{key[1]}.{backend}.log").open("a") as log:
         subprocess.run(
             cmd,
@@ -95,15 +109,18 @@ def execute(folder, case, key, stop, backend, threads, args, fitted=True):
         )
 
 
-def gpu_gate(root, args):
+def gpu_gate(root, args, tiled=False):
     # Build two independent full small blocks on this GPU before using target data.
     case = (16, 32, 96)
+    if tiled:
+        args = copy.copy(args)
+        args.ka = 6.0
     key = (1, 1)
     parts = []
     with tempfile.TemporaryDirectory(dir=root, prefix="gpu-control-") as name:
         for backend in ("cpu", "cuda"):
             dest = Path(name) / backend
-            execute(dest, case, key, case[1], backend, 2, args)
+            execute(dest, case, key, case[1], backend, 2, args, cuda_tile=7 if tiled else None)
             path = dest / "s1p1.bin"
             with path.open("rb") as f:
                 f.readline()
@@ -121,12 +138,20 @@ def run_case(case, args, root, qualified, average_pool=None, previous_average=No
     folder.mkdir(exist_ok=True)
     keys = [(s, p) for s in range(4) for p in (0, 1)]
     done = {k: checkpoint(folder, k, case, args) for k in keys}
+    if args.matrix_only and min(done.values()) < nr:
+        counts = [sum((l - s) // 6 - (-l - 1 - s) // 6 for l in range(1, L + 1)) for s in range(4)]
+        sizes = {k: 16 * counts[k[0]]**2 + 256 for k in keys}
+        new_files = sum(sizes[k] for k in keys if not done[k])
+        slots = (args.cpu_workers if args.device != "cuda" else 0) + (args.device != "cpu")
+        scratch = sum(sorted((sizes[k] for k in keys if done[k] < nr), reverse=True)[:slots])
+        if new_files + scratch > shutil.disk_usage(folder).free:
+            raise OSError("insufficient free disk space for the T matrix and atomic checkpoints")
     # Reuse an averaged grid after a restart only when all input blocks are
     # complete and older than the committed outputs with matching physical units.
     summary = folder / "summary.json"
     csv = folder / "mueller.csv"
     full = folder / "mueller.npz"
-    if min(done.values()) == nr and all(f.is_file() for f in (summary, csv, full)):
+    if not args.matrix_only and min(done.values()) == nr and all(f.is_file() for f in (summary, csv, full)):
         newest_input = max(
             (folder / f"s{s}p{p}.bin").stat().st_mtime_ns for s, p in keys
         )
@@ -183,9 +208,10 @@ def run_case(case, args, root, qualified, average_pool=None, previous_average=No
 
     def work(key, backend, stop, slot, threads):
         try:
-            if backend == "cuda" and not qualified:
-                gpu_gate(root, args)
-                qualified.append(True)
+            tiled = L > 256
+            if backend == "cuda" and tiled not in qualified:
+                gpu_gate(root, args, tiled=tiled)
+                qualified.append(tiled)
             execute(
                 folder,
                 case,
@@ -220,11 +246,14 @@ def run_case(case, args, root, qualified, average_pool=None, previous_average=No
             for name, backend in workers:
                 if any(v[1] == name for v in active.values()):
                     continue
-                available = [
-                    k
-                    for k in keys
-                    if done[k] < nr and all(v[0] != k for v in active.values())
-                ]
+                available = []
+                for key in keys:
+                    if done[key] == nr or any(v[0] == key for v in active.values()):
+                        continue
+                    if idle_block(folder, key):
+                        done[key] = checkpoint(folder, key, case, args)
+                        if done[key] < nr:
+                            available.append(key)
                 if not available:
                     continue
                 threads = args.gpu_host_threads if backend == "cuda" else args.threads
@@ -305,6 +334,10 @@ def run_case(case, args, root, qualified, average_pool=None, previous_average=No
                 )
             elif min(done.values()) < nr:
                 time.sleep(3)
+    if args.matrix_only:
+        write(folder / "matrix.json", dict(case=case, ka=args.ka, index=args.index, aspect=args.aspect,
+                                           wavelength_um=args.wavelength, complete_blocks=len(keys)))
+        return None
     if average_pool is not None:
         return average_pool.submit(
             finish_average, folder, case, args, avg_threads(args)
@@ -412,7 +445,26 @@ def main():
     )
     p.add_argument("--gpu-host-threads", type=int, default=2)
     p.add_argument("--chunk", type=int, default=16)
+    p.add_argument("--matrix-only", action="store_true", help="save the T matrix and skip orientation averaging")
+    p.add_argument("--checkpoint-every", type=int, default=8, help="checkpoint interval in layers within each packet")
     args = p.parse_args()
+    if args.matrix_only and args.refine_if_needed:
+        p.error("conditional convergence requires averaged results")
+    if args.checkpoint_every < 1:
+        p.error("checkpoint interval must be positive")
+    for L, nr, nt in (args.case or []) + ([args.refine_if_needed] if args.refine_if_needed else []):
+        if not (1 <= L <= 368 and nr > 0 and nt >= 2 and nt % 2 == 0):
+            p.error("invalid L, radial or polar grid")
+        if L > 256 and not (args.matrix_only and args.fast_layers):
+            p.error("orders above 256 require --fast-layers --matrix-only")
+        if L > 256 and args.device != "cuda" and args.cpu_workers > 1:
+            meminfo = Path("/proc/meminfo")
+            if meminfo.is_file():
+                available = int(next(line.split()[1] for line in meminfo.read_text().splitlines()
+                                     if line.startswith("MemAvailable:"))) * 1024
+                block = (L * (L + 2) + 5) // 6 + L
+                if 68 * block**2 * args.cpu_workers > available:
+                    p.error("insufficient available RAM for concurrent large CPU blocks; reduce --cpu-workers")
     if args.total_threads is not None and args.total_threads < 1:
         p.error("--total-threads must be positive")
     root = args.out.resolve()
@@ -435,7 +487,7 @@ def main():
         previous = None
         qualified = []
         pipeline = (
-            args.fast_layers
+            not args.matrix_only and args.fast_layers
             and args.device == "hybrid"
             and (args.total_threads or 0) > max(2, args.gpu_host_threads)
         )
@@ -456,6 +508,9 @@ def main():
                         current = current.result()
                     results.append(difference(left, current))
                 previous = current
+        if args.matrix_only:
+            write(root / "status.json", dict(stage="matrix_complete", cases=cases))
+            return
         extra = args.refine_if_needed or (
             [147, 960, 896] if args.case is None else None
         )

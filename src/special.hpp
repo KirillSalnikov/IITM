@@ -74,6 +74,21 @@ inline Angular angular(const std::vector<Mode> &modes, const Grid &theta) {
         int k = std::abs(m);
         for (int t = 0; t < a.half; t++) {
             double x = theta.x[t], sin_theta = std::sqrt((1 - x) * (1 + x));
+            if (sin_theta == 0.) {
+                for (int id : ids) {
+                    const int l = modes[id].l;
+                    const size_t pos = size_t(id) * a.half + t;
+                    const double parity = x < 0 && l % 2 ? -1. : 1.;
+                    a.d[pos] = k ? 0. : parity;
+                    if (k == 1) {
+                        const double ratio = .5 * std::sqrt(double(l * (l + 1))) *
+                                             (m < 0 ? -1. : 1.) * parity * x;
+                        a.pi[pos] = m * ratio;
+                        a.tau[pos] = x * ratio;
+                    }
+                }
+                continue;
+            }
             double prev = 0, v = (m < 0 && k % 2) ? -1. : 1.;
             for (int h = 1; h <= k; h++)
                 v *= sin_theta * std::sqrt((2. * h - 1) / (2 * h));
@@ -118,6 +133,22 @@ inline Wave wave(int l, int pol, double x) {
         for (int h = 0; h <= pol; h++)
             v.g[i][h] = .5 * I * (v.h[i] * v.j[h] + v.j[i] * v.h[h]);
     return v;
+}
+// Radial functions are independent of azimuthal order at a fixed radius.
+inline std::vector<Wave> modal_waves(const std::vector<Mode> &ms, double r) {
+    std::vector<Wave> result(ms.size());
+    int last = -1;
+    Wave pair[2];
+    for (size_t i = 0; i < ms.size(); ++i) {
+        const auto mode = ms[i];
+        if (mode.l != last) {
+            last = mode.l;
+            for (int pol = 0; pol < 2; ++pol)
+                pair[pol] = wave(last, pol, r);
+        }
+        result[i] = pair[mode.pol];
+    }
+    return result;
 }
 inline Z mie(int l, int pol, double x, double n) {
     double j = std::sph_bessel(l, x), dj = std::sph_bessel(l - 1, x) - l * j / x;

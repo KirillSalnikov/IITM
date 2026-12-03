@@ -62,6 +62,8 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
         extinction_sum = 0.0
         max_column_defect = 0.0
         for L, ms, v, mirrored in blocks(folder):
+            if L > 256:
+                raise ValueError("analytic averaging supports orders up to 256; use orientations.py for this grid")
             if packed is None:
                 q = 2 * L * (L + 2)
                 az = np.array(
