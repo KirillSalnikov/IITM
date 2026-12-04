@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""Command-line entry point for a single particle or a SciIce size series."""
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
+if sys.argv[1:2] == ["series"]:
+    from size_series import main
+    sys.exit(main(sys.argv[2:], auto_default=True))
+from run import main
+sys.exit(main(sys.argv[1:], auto_default=True))

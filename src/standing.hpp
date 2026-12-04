@@ -1,6 +1,8 @@
 // Lossless invariant imbedding in the real standing-wave basis.
 // Included after material_rows(), since material assembly is shared with the
 // outgoing-wave solver. All transposes below are ordinary transposes.
+#include <limits>
+
 #ifdef SCIPY_BLAS
 #define dgemm_ scipy_dgemm_
 #define dgetrf_ scipy_dgetrf_
@@ -279,7 +281,6 @@ struct StandingBlock {
     static Z phase(int pol) { return pol ? Z(0, 1) : Z(1, 0); }
     void start(const Matrix &t, const Basis &b, const std::vector<Wave> &waves) {
         int n = t.n;
-        scale.resize(n);
         // A mixed-precision checkpoint can have a small lossless-unitarity
         // defect. A one-phase real basis would discard part of its field,
         // amplified near a standing-wave pole. Check each incoming column.
@@ -291,7 +292,65 @@ struct StandingBlock {
                 power += std::norm(t(i, j));
             defect = std::max(defect, std::abs(power + t(j, j).real()) / (1. + power));
         }
-        const bool complex_basis = defect > 2e-12 || std::getenv("IITM_COMPLEX_STANDING");
+        const char *check = std::getenv("IITM_CHECK_REAL_CHART");
+        bool complex_basis = defect > 2e-12;
+        double tangent = .375;
+        if (std::getenv("IITM_COMPLEX_STANDING")) {
+            complex_basis = true;
+        } else if (complex_basis && defect <= 1e-9 && n <= 4096 && check && std::string(check) == "1") {
+            // Use a different standing-wave phase near the precision boundary.
+            // Accept it only after reconstructing the complete incoming field.
+            tangent = -.375;
+            initialize(t, b, waves, false, tangent);
+            const double error = reconstruction_error(t, b);
+            complex_basis = !(error <= 1e-9);
+            std::clog << "balanced chart defect " << defect << " reconstruction " << error
+                      << " columns " << (complex_basis ? 2 * n : n) << '\n';
+        }
+        initialize(t, b, waves, complex_basis, tangent);
+    }
+    // Consumes the trial chart in the same normalization as an ordinary checkpoint.
+    double reconstruction_error(const Matrix &t, const Basis &b) {
+        const int n = t.n;
+        const auto trial_scale = scale;
+        Matrix recovered(0);
+        recovered.n = n;
+        try {
+            finish(recovered, b);
+        } catch (const std::runtime_error &) {
+            // A singular coordinate system still admits the two-panel representation.
+            return std::numeric_limits<double>::infinity();
+        }
+
+        double total = 0., diff = 0., worst = 0.;
+        double near_total = 0., near_diff = 0., near_worst = 0.;
+#pragma omp parallel for reduction(+ : total, diff, near_total, near_diff) reduction(max : worst, near_worst) schedule(static)
+        for (int j = 0; j < n; ++j) {
+            double power = 0., delta = 0., near_power = 0., near_delta = 0.;
+            for (int i = 0; i < n; ++i) {
+                const Z field = t(i, j), change = field - recovered(i, j);
+                power += std::norm(field);
+                delta += std::norm(change);
+                // The irregular-wave coefficients have scale factors on both indices.
+                near_power += std::norm((field * trial_scale[i]) * trial_scale[j]);
+                near_delta += std::norm((change * trial_scale[i]) * trial_scale[j]);
+            }
+            total += power;
+            diff += delta;
+            near_total += near_power;
+            near_diff += near_delta;
+            worst = std::max(worst, delta / (1. + power));
+            near_worst = std::max(near_worst, near_delta / (1. + near_power));
+        }
+        if (!(total > 0. && near_total > 0. && std::isfinite(total) && std::isfinite(diff) &&
+              std::isfinite(near_total) && std::isfinite(near_diff)))
+            return std::numeric_limits<double>::infinity();
+        return std::sqrt(std::max({diff / total, worst, near_diff / near_total, near_worst}));
+    }
+    void initialize(const Matrix &t, const Basis &b, const std::vector<Wave> &waves,
+                    bool complex_basis, double tangent) {
+        const int n = t.n;
+        scale.resize(n);
         const int columns = complex_basis ? 2 * n : n;
         regular = RealArray(n, columns);
         irregular = RealArray(n, columns);
@@ -300,7 +359,7 @@ struct StandingBlock {
                 std::ldexp(1., std::ilogb(std::max({1., std::abs(waves[i].h[0]), std::abs(waves[i].h[1])})));
         // A common complex phase chooses a real basis of regular solutions.
         // Left/right power-of-two scaling balances the evanescent modes.
-        const Z chart(1., .375);
+        const Z chart(1., tangent);
 #pragma omp parallel for schedule(static)
         for (int j = 0; j < n; j++)
             for (int i = 0; i < n; i++) {
@@ -394,6 +453,9 @@ struct StandingBlock {
         const double full = dr * r * r * (g.index * g.index - 1.);
         const bool near_sphere = can_reduce && coverage > .94 &&
                                  inner.prepare(vt, vr, electric, c, full, full / (g.index * g.index));
+        // For many incident columns, solve once for the radial response
+        // (I + Vr C Vt_ee C)^-1 Vr, then apply it to each RHS with GEMM.
+        const bool factor_response = q >= 96 && regular.cols >= q + q/2;
         RealArray den, coupling;
         std::vector<int> piv(q);
         if (compressed || near_sphere) {
@@ -418,24 +480,41 @@ struct StandingBlock {
             dgetrf_(&q, &q, den.data.data(), &q, piv.data(), &info);
             if (info)
                 throw std::runtime_error("standing radial factorization failed");
+            if (factor_response) {
+                dgetrs_("N", &q, &q, den.data.data(), &q, piv.data(), vr.data.data(), &q, &info);
+                if (info)
+                    throw std::runtime_error("standing radial response solve failed");
+                den = RealArray();
+            }
+        }
+        // Reuse balanced radial wave factors for every incident column.
+        // Keep mode coefficients contiguous for the per-column streaming loops.
+        std::vector<double> jt(n), yt(n), jr(q), yr(q);
+        for (int i = 0; i < n; ++i) {
+            jt[i] = waves[i].j[0] * scale[i];
+            yt[i] = waves[i].h[0].imag() / scale[i];
+            if (position[i] >= 0) {
+                jr[position[i]] = waves[i].j[1] * scale[i];
+                yr[position[i]] = waves[i].h[1].imag() / scale[i];
+            }
         }
         // Independent incident columns share the same shell and radial factors.
         const char *setting = std::getenv("IITM_RHS_TILE");
-        const int tile = setting ? std::stoi(setting) : (n > 8192 ? 512 : regular.cols);
+        const int tile = setting ? std::stoi(setting) : (n >= 1536 ? 512 : regular.cols);
         if (tile < 1)
             throw std::invalid_argument("IITM_RHS_TILE must be positive");
         for (int first = 0; first < regular.cols; ) {
             int columns = std::min(tile, regular.cols - first);
             RealArray ft(n, columns), fr(q, columns), xt(n, columns), xr(q, columns);
 #pragma omp parallel for schedule(static)
-            for (int j = 0; j < columns; j++)
-                for (int i = 0; i < n; i++) {
-                    const auto &w = waves[i];
-                    double p = regular(i, first + j), v = irregular(i, first + j);
-                    ft(i, j) = (w.j[0] * scale[i]) * p + (w.h[0].imag() / scale[i]) * v;
-                    if (ms[i].pol)
-                        fr(position[i], j) = (w.j[1] * scale[i]) * p + (w.h[1].imag() / scale[i]) * v;
-                }
+            for (int j = 0; j < columns; ++j) {
+                const double *reg = &regular(0, first+j), *irr = &irregular(0, first+j);
+#pragma omp simd
+                for (int i = 0; i < n; ++i)
+                    ft(i,j) = jt[i]*reg[i] + yt[i]*irr[i];
+                for (int a = 0; a < q; ++a)
+                    fr(a,j) = jr[a]*reg[electric[a]] + yr[a]*irr[electric[a]];
+            }
             if (compressed)
                 reduced.apply(ft, fr, xt, xr);
             else if (near_sphere)
@@ -448,19 +527,26 @@ struct StandingBlock {
                     for (int i = 0; i < q; i++)
                         fr(i, j) -= c[i] * xt(electric[i], j);
                 real_product(vr, fr, xr);
-                int info = 0;
-                dgetrs_("N", &q, &columns, den.data.data(), &q, piv.data(), xr.data.data(), &q, &info);
-                if (info)
-                    throw std::runtime_error("standing radial solve failed");
+                if (!factor_response) {
+                    int info = 0;
+                    dgetrs_("N", &q, &columns, den.data.data(), &q, piv.data(), xr.data.data(), &q, &info);
+                    if (info)
+                        throw std::runtime_error("standing radial solve failed");
+                }
                 real_product(coupling, xr, xt, 1.);
             }
 #pragma omp parallel for schedule(static)
             for (int j = 0; j < columns; j++)
                 for (int i = 0; i < n; i++) {
-                    const auto &w = waves[i];
-                    double x = xt(i, j), y = ms[i].pol ? xr(position[i], j) : 0.;
-                    regular(i, first + j) += (w.h[0].imag() * x + w.h[1].imag() * y) / scale[i];
-                    irregular(i, first + j) -= (w.j[0] * x + w.j[1] * y) * scale[i];
+                    const int a = position[i];
+                    const double x = xt(i,j);
+                    double da = yt[i]*x, db = jt[i]*x;
+                    if (a >= 0) {
+                        da += yr[a]*xr(a,j);
+                        db += jr[a]*xr(a,j);
+                    }
+                    regular(i,first+j) += da;
+                    irregular(i,first+j) -= db;
                 }
             first += columns;
         }

@@ -12,7 +12,10 @@ from pathlib import Path
 import subprocess
 import time
 import numpy as np
-from average import average
+from average import average, supports_native_blocks
+from refinement import (GIB, accuracy_flags, accuracy_options, adaptive_grids, passes, available_ram,
+                        worker_ram, so3_ram, mode_counts, cpu_workers)
+import math
 
 bin_dir = Path(__file__).resolve().parents[1] / "build"
 
@@ -73,7 +76,33 @@ def idle_block(folder, key):
     return True
 
 
-def execute(folder, case, key, stop, backend, threads, args, fitted=True, cuda_tile=None):
+def cache_local_workers(threads):
+    """Choose one allowed hardware thread per core in two distinct L3 domains."""
+    if not threads or not hasattr(os, "sched_getaffinity") or not shutil.which("taskset"):
+        return {}
+    domains = {}
+    seen_cores = set()
+    try:
+        for cpu in sorted(os.sched_getaffinity(0)):
+            base = Path(f"/sys/devices/system/cpu/cpu{cpu}")
+            siblings = (base / "topology/thread_siblings_list").read_text().strip()
+            if siblings in seen_cores:
+                continue
+            cache = base / "cache/index3"
+            if (cache / "level").read_text().strip() != "3":
+                return {}
+            shared = (cache / "shared_cpu_list").read_text().strip()
+            domains.setdefault(shared, []).append(cpu)
+            seen_cores.add(siblings)
+    except OSError:
+        return {}
+    groups = [cores[:threads] for cores in domains.values() if len(cores) >= threads]
+    if len(groups) < 2:
+        return {}
+    return {"cpu1": groups[0], "cpu2": groups[1]}
+
+
+def execute(folder, case, key, stop, backend, threads, args, fitted=True, cuda_tile=None, cpu_set=None, standing_packet=False):
     folder.mkdir(exist_ok=True, parents=True)
     exe = bin_dir / ("iitm_hex_cpu" if backend == "cpu" else "iitm_hex_cuda")
     cmd = [
@@ -82,6 +111,8 @@ def execute(folder, case, key, stop, backend, threads, args, fitted=True, cuda_t
             str, [args.ka, args.index, args.aspect, *case, *key, backend, folder, stop]
         ),
     ]
+    if cpu_set:
+        cmd = ["taskset", "--cpu-list", ",".join(map(str, cpu_set)), *cmd]
     if fitted:
         cmd.append("fitted")
     environment = dict(
@@ -97,6 +128,9 @@ def execute(folder, case, key, stop, backend, threads, args, fitted=True, cuda_t
             environment["IITM_COMPLEX_STANDING"] = "1"
     else:
         environment.pop("IITM_FAST_LAYERS", None)
+    if standing_packet:
+        environment["IITM_STANDING_PACKET"] = "1"
+        environment.setdefault("IITM_CHECK_REAL_CHART", "1")
     if cuda_tile is not None and backend == "cuda":
         environment["IITM_CUDA_TILE"] = str(cuda_tile)
     with (folder / f"s{key[0]}p{key[1]}.{backend}.log").open("a") as log:
@@ -138,7 +172,7 @@ def run_case(case, args, root, qualified, average_pool=None, previous_average=No
     folder.mkdir(exist_ok=True)
     keys = [(s, p) for s in range(4) for p in (0, 1)]
     done = {k: checkpoint(folder, k, case, args) for k in keys}
-    if args.matrix_only and min(done.values()) < nr:
+    if min(done.values()) < nr:
         counts = [sum((l - s) // 6 - (-l - 1 - s) // 6 for l in range(1, L + 1)) for s in range(4)]
         sizes = {k: 16 * counts[k[0]]**2 + 256 for k in keys}
         new_files = sum(sizes[k] for k in keys if not done[k])
@@ -174,6 +208,11 @@ def run_case(case, args, root, qualified, average_pool=None, previous_average=No
         workers.append(("cuda", "cuda"))
     if args.total_threads:
         workers.sort(key=lambda worker: worker[1] != "cuda")
+    cpu_sets = {}
+    if (args.fast_layers and L >= 100 and args.cpu_workers == 2 and
+            args.total_threads and args.total_threads % 2 == 0):
+        cpu_sets = cache_local_workers(args.total_threads // 2)
+    assigned_cpus = {}
     thread_counts = {}
     failed_gpu = False
 
@@ -190,6 +229,7 @@ def run_case(case, args, root, qualified, average_pool=None, previous_average=No
                 total_layers=8 * nr,
                 assigned={v[1]: list(v[0]) for v in active.values()},
                 worker_threads=dict(thread_counts),
+                worker_cpus=dict(assigned_cpus),
                 concurrent_average_threads=avg_threads(args)
                 if previous_average is not None and not previous_average.done()
                 else 0,
@@ -206,7 +246,7 @@ def run_case(case, args, root, qualified, average_pool=None, previous_average=No
         failed_gpu = True
     last_probe = 0
 
-    def work(key, backend, stop, slot, threads):
+    def work(key, backend, stop, slot, threads, cpu_set, standing_packet):
         try:
             tiled = L > 256
             if backend == "cuda" and tiled not in qualified:
@@ -220,6 +260,8 @@ def run_case(case, args, root, qualified, average_pool=None, previous_average=No
                 backend,
                 threads,
                 args,
+                cpu_set=cpu_set,
+                standing_packet=standing_packet,
             )
         finally:
             if slot:
@@ -232,6 +274,7 @@ def run_case(case, args, root, qualified, average_pool=None, previous_average=No
                     continue
                 key, name = active.pop(f)
                 del thread_counts[name]
+                assigned_cpus.pop(name, None)
                 try:
                     f.result()
                 except Exception as e:
@@ -318,11 +361,18 @@ def run_case(case, args, root, qualified, average_pool=None, previous_average=No
                 # probes only. Keep the CPU tail short when it can strand the GPU.
                 if backend == "cuda" and args.fast_layers:
                     last_probe = 0
+                cpu_set = cpu_sets.get(name)
+                if cpu_set and (len(cpu_set) != threads or "cuda" in thread_counts):
+                    cpu_set = None
+                if cpu_set:
+                    assigned_cpus[name] = cpu_set
                 packet = args.chunk
+                native_layers = getattr(args, "standing_packet_layers", 0)
+                standing_packet = bool(cpu_set and key[0] in (1, 2) and native_layers)
                 if args.fast_layers and backend == "cpu" and args.device == "hybrid":
-                    packet = min(packet, 8)
+                    packet = min(packet, native_layers if standing_packet else 8)
                 stop = min(nr, done[key] + packet)
-                active[pool.submit(work, key, backend, stop, slot, threads)] = (
+                active[pool.submit(work, key, backend, stop, slot, threads, cpu_set, standing_packet)] = (
                     key,
                     name,
                 )
@@ -388,33 +438,94 @@ def finish_average(folder, case, args, threads):
 def difference(test, reference):
     if not np.array_equal(test[:, 0], reference[:, 0]):
         raise ValueError("Angle grids differ")
+    if not (np.isfinite(test).all() and np.isfinite(reference).all() and np.all(reference[:, 1] > 0)):
+        raise ValueError("convergence comparison requires finite data and positive reference M11")
     err = abs(test[:, 1:] - reference[:, 1:]) / reference[:, 1, None]
     pk = np.argmax(err, axis=0)
 
     def ldr(a):
-        return (a[-1, 1] - a[-1, 3]) / (a[-1, 1] + a[-1, 3])
+        denom = a[-1, 1] + a[-1, 3]
+        return (a[-1, 1] - a[-1, 3]) / denom if denom else None
+
+    left, right = ldr(test), ldr(reference)
+    relative = None
+    if left is not None and right is not None:
+        if right:
+            relative = float(abs(left / right - 1))
+        elif left == 0:
+            relative = 0.
 
     return dict(
         max_diff_over_reference_M11=err[pk, np.arange(6)].tolist(),
         angles_deg=reference[pk, 0].tolist(),
-        relative_LDR_180=float(abs(ldr(test) / ldr(reference) - 1)),
+        relative_LDR_180=relative if relative is not None and math.isfinite(relative) else None,
     )
 
 
 def converged(comparison):
-    return (
-        max(*comparison["max_diff_over_reference_M11"], comparison["relative_LDR_180"])
-        <= 0.01
-    )
+    return passes(comparison, {"percent": 1., "ldr_percent": 1.})
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("out", type=Path)
-    p.add_argument("--ka", type=float, default=80)
-    p.add_argument("--index", type=float, default=1.3116)
-    p.add_argument("--aspect", type=float, default=1.6495721976846451)
-    p.add_argument("--wavelength", type=float, default=0.532)
+def automatic_case(args, root, options):
+    native = supports_native_blocks(bin_dir / "compact_so3")
+    ram = available_ram()
+    budget = min(args.average_gib * GIB, ram or math.inf)
+    qualified, cases, comparisons = [], [], []
+    previous, streak = None, 0
+    reason = "angular_order_limit"
+    for case in adaptive_grids(args.ka, options):
+        l, _, nt = case
+        if so3_ram(l, native) > budget:
+            reason = "average_memory_limit"
+            break
+        workers = args.cpu_workers or cpu_workers(args.device, args.ka, l, nt)
+        if ram and args.device != "cuda":
+            if worker_ram(l, nt) > ram:
+                reason = "worker_memory_limit"
+                break
+            workers = min(workers, max(1, ram // worker_ram(l, nt)))
+        job = copy.copy(args)
+        job.cpu_workers = int(workers)
+        modes = max(mode_counts(l))
+        job.standing_packet_layers = 32 if (75 <= args.ka <= 95 and workers == 2 and
+            shutil.disk_usage(root).free > (32 + 64*workers)*modes**2 + 32*sum(c*c for c in mode_counts(l)[:4])) else 0
+        print(f"Grid {len(cases)+1}: L={l}, Nr={case[1]}, Ntheta={nt}", flush=True)
+        current = run_case(case, job, root, qualified)
+        cases.append(case)
+        if previous is not None:
+            comparison = difference(previous, current)
+            comparisons.append(comparison)
+            streak = streak + 1 if passes(comparison, options) else 0
+            if streak >= options["successive"]:
+                reason = "tolerance_met"
+                break
+        previous = current
+        if len(cases) == options["max_grids"]:
+            reason = "grid_count_limit"
+    passed = reason == "tolerance_met"
+    output = "L{}-r{}-t{}".format(*cases[-1]) if cases else None
+    status = dict(stage="converged" if passed else "convergence_open", reason=reason,
+                  accuracy=options, passed_comparisons=streak, cases=cases, comparisons=comparisons,
+                  output=output)
+    write(root / "status.json", status)
+    print(f"{status['stage']} ({reason}); results: {root / output if output else root}", flush=True)
+    return 0 if passed else 2
+
+
+def main(argv=None, auto_default=False):
+    p = argparse.ArgumentParser(description=__doc__, epilog="Size sweep: ./iitm series --help")
+    p.add_argument("out", nargs="?", type=Path, help="output directory (alternative to -o)")
+    p.add_argument("-o", "--output", type=Path, help="output and restart directory")
+    size = p.add_mutually_exclusive_group()
+    size.add_argument("-k", "--ka", type=float, help="equivalent-volume size parameter")
+    size.add_argument("-r", "--radius", type=float, help="equivalent-volume radius in micrometres")
+    p.add_argument("-n", "--index", type=float, default=1.3116, help="real refractive index")
+    p.add_argument("-a", "--aspect", type=float, default=1.6495721976846451, help="height / flat-to-flat diameter")
+    p.add_argument("-w", "--wavelength", type=float, default=0.532, help="vacuum wavelength in micrometres")
+    p.add_argument("--auto", action="store_true", help="select and refine grids to measured convergence")
+    p.add_argument("--plan", action="store_true", help="print adaptive candidate grids without running the solver")
+    p.add_argument("--average-gib", type=float, default=46, help="memory budget for automatic analytic averaging")
+    accuracy_flags(p)
     p.add_argument(
         "--case", action="append", nargs=3, type=int, metavar=("L", "NR", "NTHETA")
     )
@@ -425,16 +536,15 @@ def main():
         metavar=("L", "NR", "NTHETA"),
         help="additional finer case, run only if the last grid comparison exceeds 1 percent",
     )
-    p.add_argument("--device", choices=("hybrid", "cpu", "cuda"), default="hybrid")
-    p.add_argument("--threads", type=int, default=7)
+    p.add_argument("-d", "--device", choices=("auto", "hybrid", "cpu", "cuda"), default=None)
+    p.add_argument("--threads", type=int)
     p.add_argument(
         "--cpu-workers",
         type=int,
-        default=1,
         help="independent blocks solved simultaneously on CPU",
     )
     p.add_argument(
-        "--total-threads",
+        "-j", "--total-threads",
         type=int,
         help="share a total CPU thread budget between active workers; use it for analytic averaging",
     )
@@ -443,11 +553,53 @@ def main():
         action="store_true",
         help="use lossless real transfer on CPU, scaled mixed precision on CUDA; overlap analytical averaging of consecutive grids",
     )
+    p.add_argument("--fp64", action="store_true", help="use the full double-precision layer solver")
     p.add_argument("--gpu-host-threads", type=int, default=2)
-    p.add_argument("--chunk", type=int, default=16)
+    p.add_argument("--chunk", type=int, help="maximum layers per worker packet")
     p.add_argument("--matrix-only", action="store_true", help="save the T matrix and skip orientation averaging")
     p.add_argument("--checkpoint-every", type=int, default=8, help="checkpoint interval in layers within each packet")
-    args = p.parse_args()
+    args = p.parse_args(argv)
+    if args.output and args.out:
+        p.error("specify the output only once")
+    args.out = args.output or args.out
+    if not args.out and not args.plan:
+        p.error("supply -o DIR")
+    wants_policy = any((args.auto, args.accuracy is not None, args.strict, args.min_grid,
+                        args.max_grids is not None, args.ldr_percent is not None, args.plan))
+    if wants_policy and (args.case or args.refine_if_needed or args.matrix_only):
+        p.error("automatic convergence requires analytic averaging and automatically selected grids")
+    auto = wants_policy or (auto_default and not (args.case or args.refine_if_needed or args.matrix_only))
+    if auto_default and args.ka is None and args.radius is None:
+        p.error("supply -k KA or -r RADIUS")
+    if not all(math.isfinite(x) and x > 0 for x in (args.wavelength, args.aspect, args.index, args.average_gib)):
+        p.error("wavelength, aspect, refractive index and average memory budget must be positive and finite")
+    if args.radius is not None:
+        args.ka = 2*math.pi*args.radius/args.wavelength
+    elif args.ka is None:
+        args.ka = 80.
+    if not (math.isfinite(args.ka) and args.ka > 0):
+        p.error("size must be positive and finite")
+    if args.chunk is None:
+        args.chunk = 32 if auto else 16
+    options = accuracy_options(p, args)
+    if auto and args.index == 1:
+        p.error("index 1 gives zero scattering; relative Mueller and LDR errors are undefined")
+    if args.device in (None, "auto"):
+        args.device = "cpu" if auto and args.ka < 3 else "hybrid"
+    if args.fast_layers and args.fp64:
+        p.error("choose either --fp64 or --fast-layers")
+    if args.plan:
+        print(json.dumps(dict(ka=args.ka, device=args.device, accuracy=options,
+                              candidate_grids=list(adaptive_grids(args.ka, options))), indent=2))
+        return 0
+    if auto and args.threads is None and args.total_threads is None:
+        args.total_threads = min(16, len(os.sched_getaffinity(0)))
+    if args.threads is None:
+        args.threads = 7
+    if auto:
+        args.fast_layers = not args.fp64
+    else:
+        args.cpu_workers = 1 if args.cpu_workers is None else args.cpu_workers
     if args.matrix_only and args.refine_if_needed:
         p.error("conditional convergence requires averaged results")
     if args.checkpoint_every < 1:
@@ -472,7 +624,7 @@ def main():
     if (
         min(
             args.threads,
-            args.cpu_workers,
+            args.cpu_workers if args.cpu_workers is not None else 1,
             args.gpu_host_threads,
             args.chunk,
             args.wavelength,
@@ -482,6 +634,17 @@ def main():
         p.error("threads, chunk, and wavelength must be positive")
     with (root / "run.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        identity_path = root / "input.json"
+        identity = dict(ka=args.ka, index=args.index, aspect=args.aspect, wavelength=args.wavelength,
+                        fast_layers=args.fast_layers)
+        if identity_path.exists() and json.loads(identity_path.read_text()) != identity:
+            p.error("this output directory has different input or precision; select another directory")
+        if args.fp64 and not identity_path.exists() and any(root.glob("L*-r*-t*/*.bin")):
+            p.error("existing blocks have unrecorded precision; use a fresh directory for --fp64")
+        if auto or args.fp64 or identity_path.exists():
+            write(identity_path, identity)
+        if auto:
+            return automatic_case(args, root, options)
         cases = args.case or [[137, 384, 576], [141, 768, 768]]
         results = []
         previous = None
@@ -537,4 +700,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

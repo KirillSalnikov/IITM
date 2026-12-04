@@ -79,6 +79,11 @@ def reduced_shell_error(folder):
     worst = 0.
     for s, aspect in ((0, 0.4), (1, 1.6495721976846451)):
         ref = sector(folder / f"dense-{s}", s, 1, 24, True, fast=True, aspect=aspect, order=40, dense_shells=True)
+        if s == 1:
+            # This unsplit block is large enough to solve for the radial response.
+            # Cross-check its dense FP64 result against the independent complex solver.
+            direct = sector(folder / "complex-radial", s, 1, 24, True, aspect=aspect, order=40)
+            np.testing.assert_array_less(np.linalg.norm(direct - ref), 1e-10 * np.linalg.norm(direct))
         dst = folder / f"reduced-{s}"
         sector(dst, s, 1, 16, True, fast=True, aspect=aspect, order=40)
         actual = sector(dst, s, 1, 24, True, fast=True, aspect=aspect, order=40)
@@ -173,6 +178,39 @@ def check_native_average(folder):
     np.testing.assert_allclose(diagnostics, reference_diagnostics, rtol=2e-13, atol=1e-14)
 
 
+def check_accuracy_cli(folder):
+    import json
+    import run
+    from refinement import adaptive_grids
+    options = dict(min_grid=[78, 312, 600], max_grids=4)
+    grids = list(adaptive_grids(2, options))
+    assert grids[0] == (78, 312, 600) and len(grids) == 4
+    assert all(all(b > a for a,b in zip(left,right)) and right[2] % 2 == 0
+               for left,right in zip(grids,grids[1:]))
+    angles = np.linspace(0, 180, 1801)
+    def matrix(value):
+        data = np.ones((len(angles), 7))
+        data[:,0], data[:,2], data[:,3] = angles, value, .8
+        return data
+    # A failed comparison in the middle must reset the strict success count.
+    output = folder / "adaptive-status"
+    args = ["-o", str(output), "-k", "2", "-e", "1", "--strict", "-d", "cpu"]
+    samples = [matrix(v) for v in (0., .001, .2, .201, .202)]
+    with patch.object(run, "run_case", side_effect=samples):
+        assert run.main(args + ["--max-grids","5"], auto_default=True) == 0
+    status = json.loads((output/"status.json").read_text())
+    assert len(status["cases"]) == 5 and status["passed_comparisons"] == 2
+    with patch.object(run, "run_case", side_effect=samples):
+        assert run.main(args + ["--max-grids","4"], auto_default=True) == 2
+    status = json.loads((output/"status.json").read_text())
+    assert status["stage"] == "convergence_open" and status["reason"] == "grid_count_limit"
+    assert status["passed_comparisons"] == 1
+    zero = matrix(0)
+    zero[:,3] = zero[:,1]
+    assert run.difference(zero,zero)["relative_LDR_180"] == 0.
+    assert run.difference(samples[0],zero)["relative_LDR_180"] is None
+
+
 def check_series_restart(folder):
     # The first average may finish in the background. Retain its blocks until
     # both outputs are validated and do not launch a conditional third grid.
@@ -198,6 +236,91 @@ def check_series_restart(folder):
         assert (folder / 'node-001/L121-r12-t14/s0p0.bin').exists()
         series.run_node(folder, row, [], options, [])
         assert scheduled == [(True, False), (False, True)]
+
+
+def check_chart_selection(folder):
+    source = folder / "chart-source"
+    values = sector(source, 1, 0, 8, True, fast=True, order=16)
+    n = int(np.sqrt(values.size))
+    name = "s1p0.bin"
+    with (source / name).open("rb") as stream:
+        header = stream.readline() + stream.readline()
+    # The same small physical perturbation can be benign in a propagating
+    # channel and very large after balancing an evanescent channel.
+    for entry, columns in ((0, n), (-1, 2*n)):
+        seed = values.copy()
+        seed[entry] += 4e-11
+        outputs = []
+        for force in (False, True):
+            dest = folder / f"guard-{entry}-{force}"
+            dest.mkdir()
+            with (dest / name).open("wb") as stream:
+                stream.write(header)
+                seed.tofile(stream)
+            env = dict(os.environ, IITM_FAST_LAYERS="1", IITM_CHECK_REAL_CHART="1",
+                       OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
+            if force:
+                env["IITM_COMPLEX_STANDING"] = "1"
+            else:
+                env.pop("IITM_COMPLEX_STANDING", None)
+            log = subprocess.check_output(
+                [here / "iitm_hex_cpu", "6", "1.3116", "1.6495721976846451", "16", "24", "64",
+                 "1", "0", "cpu", dest, "16", "fitted"], env=env, stderr=subprocess.STDOUT, text=True)
+            if not force:
+                assert f"columns {columns}\n" in log
+            with (dest / name).open("rb") as stream:
+                stream.readline()
+                stream.readline()
+                outputs.append(np.fromfile(stream, np.complex128))
+        if columns == 2*n:
+            np.testing.assert_array_equal(*outputs)
+        else:
+            assert np.linalg.norm(outputs[0]-outputs[1]) < 1e-9 * np.linalg.norm(outputs[1])
+
+
+def check_standing_restart(folder):
+    # Capture an atomic intermediate checkpoint from a live CPU packet. Start
+    # another process from this file and compare with the uninterrupted packet.
+    for chart in ("ordinary", "complex", "checked"):
+        base = folder / f"native-source-{chart}"
+        resume = folder / f"native-resume-{chart}"
+        resume.mkdir()
+        order = 16 if chart == "checked" else 32
+        seed = sector(base, 1, 0, 8, True, fast=True, order=order)
+        checkpoint = "s1p0.bin"
+        if chart == "checked":
+            with (base / checkpoint).open("r+b") as stream:
+                stream.readline()
+                stream.readline()
+                seed[0] += 4e-11
+                seed.tofile(stream)
+        os.link(base / checkpoint, resume / checkpoint)
+        cmd = [str(here / "iitm_hex_cpu"), "6", "1.3116", "1.6495721976846451",
+               str(order), "24", "64", "1", "0", "cpu"]
+        env = dict(os.environ, IITM_FAST_LAYERS="1", IITM_STANDING_PACKET="1",
+                   IITM_CHECKPOINT_EVERY="8", OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
+        env.pop("IITM_COMPLEX_STANDING", None)
+        if chart == "complex":
+            env["IITM_COMPLEX_STANDING"] = "1"
+        elif chart == "checked":
+            env["IITM_CHECK_REAL_CHART"] = "1"
+        # Block the final portable write so the intermediate file stays visible
+        # even if the machine completes all eight remaining layers immediately.
+        fifo = resume / "s1p0.tmp"
+        os.mkfifo(fifo)
+        with subprocess.Popen([*cmd, resume, "24", "fitted"], env=env, stdout=subprocess.PIPE,
+                              text=True) as worker:
+            try:
+                assert any(" layer 16/" in line for line in worker.stdout)
+            finally:
+                worker.terminate()
+                worker.wait(timeout=10)
+        fifo.unlink()
+        subprocess.run([*cmd, base, "24", "fitted"], env=env, stdout=subprocess.DEVNULL, check=True)
+        log = subprocess.check_output([*cmd, resume, "24", "fitted"], env=env, text=True)
+        assert " layer 17/" in log and " layer 9/" not in log
+        assert (base / checkpoint).read_bytes() == (resume / checkpoint).read_bytes()
+        assert not (resume / "s1p0.standing").exists()
 
 
 def check_cuda_angles(folder):
@@ -244,7 +367,10 @@ if __name__ == "__main__":
         handoff = handoff_error(folder)
         compact = compact_error(folder)
         check_native_average(folder)
+        check_accuracy_cli(folder)
         check_series_restart(folder)
+        check_standing_restart(folder)
+        check_chart_selection(folder)
         print(
             f"Mirror and restart error {mirror:.3e}, mixed checkpoint error {handoff:.3e}, "
             f"compact average maximum difference {compact:.3e}, reduced shells {reduced:.3e}"

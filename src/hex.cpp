@@ -399,6 +399,46 @@ bool layer(Matrix &T, const Basis &bset, const Geometry &g, const Grid &theta, c
     T.a.swap(jj.a);
     return true;
 }
+// A CPU worker can resume the balanced standing-wave columns directly between
+// ordinary T-matrix checkpoints. Keep the last portable checkpoint until the
+// whole packet has finished, including when a worker is interrupted.
+void save_standing(const fs::path &path, const std::string &key, int layer, const StandingBlock &chart) {
+    fs::path temp = path;
+    temp += ".tmp";
+    std::ofstream out(temp, std::ios::binary);
+    out << key << '\n' << layer << ' ' << chart.regular.cols << '\n';
+    for (const auto *v : {&chart.scale, &chart.regular.data, &chart.irregular.data})
+        out.write(reinterpret_cast<const char *>(v->data()), v->size() * sizeof(double));
+    out.close();
+    if (!out)
+        throw std::runtime_error("standing checkpoint write failed");
+    fs::rename(temp, path);
+}
+
+int restore_standing(const fs::path &path, const std::string &key, int base, int stop,
+                     Matrix &t, StandingBlock &chart) {
+    std::ifstream in(path, std::ios::binary);
+    std::string header, fields;
+    if (!std::getline(in, header) || header != key)
+        return base;
+    int layer = 0, cols = 0;
+    std::getline(in, fields);
+    if (!(std::istringstream(fields) >> layer >> cols) || layer <= base || layer >= stop)
+        return base;
+    const int n = t.n;
+    if ((cols != n && cols != 2 * n) ||
+        fs::file_size(path) != size_t(in.tellg()) + sizeof(double) * size_t(n) * (1 + 2 * size_t(cols)))
+        throw std::runtime_error("incomplete standing checkpoint " + path.string());
+    std::vector<Z>().swap(t.a);
+    chart.scale.resize(n);
+    chart.regular = RealArray(n, cols);
+    chart.irregular = RealArray(n, cols);
+    for (auto *v : {&chart.scale, &chart.regular.data, &chart.irregular.data})
+        if (!in.read(reinterpret_cast<char *>(v->data()), v->size() * sizeof(double)))
+            throw std::runtime_error("standing checkpoint read failed");
+    return layer;
+}
+
 struct FileLock {
     int fd;
     explicit FileLock(const fs::path &p) {
@@ -488,6 +528,19 @@ int main(int argc, char **argv) try {
     const int checkpoint_every = period ? std::stoi(period) : 8;
     if (checkpoint_every < 1)
         throw std::invalid_argument("checkpoint interval must be positive");
+    const fs::path work_file = dir / (id + ".standing");
+    const bool native_packet = standing && (sector == 1 || sector == 2) &&
+                               std::getenv("IITM_STANDING_PACKET");
+    std::string work_key;
+    const bool has_work = fs::exists(work_file);
+    const fs::path work_temp = work_file.string() + ".tmp";
+    const bool abandoned_temp = fs::exists(work_temp);
+    if (native_packet) {
+        const auto stamp = fs::exists(file) ? fs::last_write_time(file).time_since_epoch().count() : 0;
+        work_key = "IITMST1 " + key.str() + " " + std::to_string(done) + " " + std::to_string(stamp);
+        if (has_work)
+            done = restore_standing(work_file, work_key, done, std::min(nr, stop), T, first_chart);
+    }
     // A second FP64 matrix is required for interleaved mirror blocks. Bound
     // this extra allocation; larger mirror pairs use the host-backed path.
     const bool resident = !std::getenv("IITM_CUDA_HOST_MATRIX") &&
@@ -506,9 +559,14 @@ int main(int argc, char **argv) try {
         if (fitted)
             tab = angular(ms, theta);
         const bool checkpoint = (rad + 1) % checkpoint_every == 0 || rad + 1 == std::min(nr, stop);
+        const bool save_work = native_packet && checkpoint && rad + 1 < std::min(nr, stop);
         auto advance = [&](Matrix &part, const Basis &b, StandingBlock &chart) {
             if (standing && part.n) {
                 chart.advance(part, b, g, theta, tab, L, radii.x[rad], radii.w[rad]);
+                if (save_work) {
+                    save_standing(work_file, work_key, rad + 1, chart);
+                    return;
+                }
                 if (checkpoint)
                     chart.finish(part, b);
                 else
@@ -529,7 +587,7 @@ int main(int argc, char **argv) try {
             advance(minus, second, second_chart);
         } else
             advance(T, first, first_chart);
-        if (checkpoint) {
+        if (checkpoint && !save_work) {
             if (split) {
                 T = Matrix(n);
                 expand(T, plus, first);
@@ -542,6 +600,10 @@ int main(int argc, char **argv) try {
             if (!out)
                 throw std::runtime_error("checkpoint write failed");
             fs::rename(temp, file);
+            if (has_work || native_packet)
+                fs::remove(work_file);
+            if (abandoned_temp)
+                fs::remove(work_temp);
             if (split)
                 std::vector<Z>().swap(T.a);
         }

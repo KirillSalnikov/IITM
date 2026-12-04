@@ -12,42 +12,15 @@ import threading
 from types import SimpleNamespace
 
 import numpy as np
+from refinement import (GIB, grids, mode_counts, so3_ram, available_ram, worker_ram, cpu_workers,
+                        accuracy_flags, accuracy_options, adaptive_grids, passes)
 from average import supports_native_blocks
 from run import bin_dir, converged, difference, run_case, write
 
 WAVELENGTH = 0.532
 ASPECT = 1.6495721976846451
 INDEX = 1.3116
-GIB = 1024**3
 
-
-def grids(x):
-    # The small-size sequence resolves the weak backscatter LDR of a faceted body.
-    # At larger x, scale shells and angular abscissae independently from the ka=80 run.
-    sizes = ((1.76, 56, 9.6, 184, 9.6, 384),
-             (1.84, 64, 12., 208, 11.2, 432),
-             (2.03, 72, 15., 240, 14., 480))
-    result = []
-    for order, min_l, rad, min_r, theta, min_t in sizes:
-        if x < .55 and min_l > 64:
-            break
-        result.append((max(min_l,math.ceil(order*x)), max(min_r,math.ceil(rad*x)),
-                       2*math.ceil(max(min_t,theta*x)/2)))
-    return result
-
-
-def mode_counts(L):
-    return [sum((l-s)//6-(-l-1-s)//6 for l in range(1,L+1)) for s in range(6)]
-
-
-def so3_ram(L, native=False):
-    n=L*(L+2)
-    counts=mode_counts(L)
-    # sum of same-residue pairs is the number of packed degree elements.
-    q=2*L+3
-    input_bytes = 0 if native else 64*n*max(counts)
-    return (input_bytes+64*sum(c*c for c in counts)+192*L**2*q
-            +4096*L*q + 8*(2*L+1)*(2*(2*L//6)+1)*L + 1*GIB)
 
 
 def starting_grids(cases, last_sizes, coarse_started, average_gib, native=False):
@@ -65,34 +38,10 @@ def starting_grids(cases, last_sizes, coarse_started, average_gib, native=False)
     return cases[1:]
 
 
-def available_ram():
-    info = Path('/proc/meminfo')
-    if not info.exists():
-        return 0
-    return int(next(line.split()[1] for line in info.read_text().splitlines()
-                    if line.startswith('MemAvailable:'))) * 1024
-
-
-def worker_ram(L, ntheta):
-    modes = max(mode_counts(L))
-    return 128*modes**2 + 24*modes*ntheta + GIB//2
-
-
-def cpu_workers(device, x, L, ntheta):
-    if device == 'cpu':
-        return 2
-    if device == 'cuda':
-        return 1
-    if x < 75:
-        return 3
-    # Reserve room for two dense CPU blocks and their concurrent CUDA host worker.
-    return 2 if available_ram() >= 3*worker_ram(L, ntheta) else 1
-
-
-def physical(r):
-    x=2*math.pi*r/WAVELENGTH
-    flat=r*(4*math.pi/(3*(math.sqrt(3)/2)*ASPECT))**(1/3)
-    return dict(radius_eq_um=r,ka_eq=x,height_um=ASPECT*flat,flat_to_flat_um=flat)
+def physical(r, wavelength=WAVELENGTH, aspect=ASPECT):
+    x=2*math.pi*r/wavelength
+    flat=r*(4*math.pi/(3*(math.sqrt(3)/2)*aspect))**(1/3)
+    return dict(radius_eq_um=r,ka_eq=x,height_um=aspect*flat,flat_to_flat_um=flat)
 
 
 def append_result_index(root, nodes):
@@ -142,22 +91,36 @@ def run_node_grids(root, row, qualified, args, last_sizes, folder, average_pool)
     # Avoid mixed-precision evaluation of very high evanescent modes at small x.
     lane='cpu' if x<3 else 'gpu'
     device='cpu' if lane=='cpu' else ('hybrid' if x<=95 else 'cuda')
-    opts=SimpleNamespace(ka=x,index=INDEX,aspect=ASPECT,wavelength=WAVELENGTH,
-                         device=device,threads=4,total_threads=8 if lane=='cpu' else 16,
-                         gpu_host_threads=4,fast_layers=True,chunk=32 if x<95 else 64,
+    policy = getattr(args, "accuracy_policy", None)
+    if getattr(args, 'device', None) not in (None, 'auto'):
+        device = args.device
+    elif policy and x > 95:
+        device = 'hybrid'
+    opts=SimpleNamespace(ka=x,index=getattr(args,'index',INDEX),aspect=getattr(args,'aspect',ASPECT),
+                         wavelength=getattr(args,'wavelength',WAVELENGTH),
+                         device=device,threads=4,total_threads=getattr(args,'total_threads',None) or (8 if lane=='cpu' else 16),
+                         gpu_host_threads=4,fast_layers=not getattr(args,"fp64",False),chunk=32 if x<95 else 64,
                          checkpoint_every=8 if x<95 else 32,matrix_only=False)
     previous=None
     prev_dir=None
     err=None
-    cases = grids(x)
-    first = folder / 'L{}-r{}-t{}'.format(*cases[0])
-    cases = starting_grids(cases, last_sizes, first.exists(), args.average_gib, args.native_blocks)
+    if policy:
+        cases = list(adaptive_grids(x, policy))
+        row.update(accuracy=policy, comparisons=[], state="average_computed_refinement_open", reason="angular_order_limit")
+    else:
+        cases = grids(x)
+        first = folder / 'L{}-r{}-t{}'.format(*cases[0])
+        cases = starting_grids(cases, last_sizes, first.exists(), args.average_gib, args.native_blocks)
+    streak = 0
     for level, case in enumerate(cases):
         L,nr,nt=case
         if L>368:
             break
         opts.cpu_workers=cpu_workers(device, x, L, nt)
         matrix_only = L>256 or so3_ram(L, args.native_blocks)>args.average_gib*GIB
+        if policy and matrix_only:
+            row['reason'] = 'average_memory_limit' if L <= 256 else 'angular_order_limit'
+            break
         if matrix_only and previous is not None:
             break
         opts.matrix_only=matrix_only
@@ -174,9 +137,17 @@ def run_node_grids(root, row, qualified, args, last_sizes, folder, average_pool)
             existing=sum(f.stat().st_size for f in case_dir.glob('*.bin'))
             scratch=16*max(counts)**2 * (1 if device=='cuda' else opts.cpu_workers+int(device=='hybrid'))
             required=max(0,matrix_bytes-existing)+max(scratch,0 if matrix_only else packed_bytes)
-            if required>shutil.disk_usage(root).free:
+            free_disk = shutil.disk_usage(root).free
+            # Reserve both generations of the largest two-panel FP64 standing
+            # checkpoint per CPU worker, in addition to the portable files.
+            n = max(counts)
+            native_scratch = 2 * opts.cpu_workers * (8*n*(1 + 4*n) + 512)
+            opts.standing_packet_layers = 32 if (75 <= x <= 95 and opts.cpu_workers == 2 and
+                                                 free_disk >= required + native_scratch) else 0
+            if required>free_disk:
                 raise OSError(f'insufficient disk for node {row["node"]}, grid {case}: {required/GIB:.1f} GiB needed')
-            write(root/f'current_{lane}.json',dict(node=row['node'],**physical_params,case=case,device=device,
+            report_lane = 'series' if getattr(args, 'total_threads', None) or getattr(args, 'device', 'auto') != 'auto' else lane
+            write(root/f'current_{report_lane}.json',dict(node=row['node'],**physical_params,case=case,device=device,
                                            matrix_only=matrix_only,started=time.strftime('%F %T %z')))
             # The second grid is mandatory for a convergence estimate. Its layers can
             # start while the first grid is being averaged. Further grids are conditional.
@@ -205,46 +176,99 @@ def run_node_grids(root, row, qualified, args, last_sizes, folder, average_pool)
             break
         previous,prev_dir=data,case_dir
         if err is not None:
+            ldr = err['relative_LDR_180']
             row.update(max_mueller_delta_pct=100*max(err['max_diff_over_reference_M11']),
-                       relative_LDR_delta_pct=100*err['relative_LDR_180'])
-            if converged(err):
-                row['state']='average_checked_1pct'
+                       relative_LDR_delta_pct=100*ldr if ldr is not None else None)
+            if policy:
+                row["comparisons"].append(dict(grid=case, **err))
+            passed = passes(err, policy) if policy else converged(err)
+            streak = streak + 1 if passed else 0
+            if streak >= (policy['successive'] if policy else 1):
+                row['state'] = 'average_converged' if policy else 'average_checked_1pct'
+                if policy:
+                    row.update(reason='tolerance_met', passed_comparisons=streak)
                 break
+        if policy:
+            row['passed_comparisons'] = streak
+            if level + 1 == policy['max_grids']:
+                row['reason'] = 'grid_count_limit'
         row['state']='average_computed_refinement_open'
+    if policy and row.get('output'):
+        # A previous sweep may have discarded this grid's blocks after refinement.
+        # Publish an output directory that still contains the selected T matrix.
+        selected = root / row['output']
+        if any(not (selected/f's{s}p{p}.bin').exists() for s in range(4) for p in (0,1)):
+            run_case((row['L'], row['nr'], row['ntheta']), opts, folder, qualified)
     write(folder/'result.json',row)
 
 
-def main():
+def main(argv=None, auto_default=False):
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('out',type=Path)
+    parser.add_argument('out', nargs='?', type=Path)
+    parser.add_argument('-o','--output',type=Path)
+    parser.add_argument('--auto', action='store_true', help='refine each size to the requested accuracy')
+    accuracy_flags(parser)
+    parser.add_argument('-n','--index',type=float,default=INDEX)
+    parser.add_argument('-w','--wavelength',type=float,default=WAVELENGTH,help='vacuum wavelength in micrometres')
+    parser.add_argument('-a','--aspect',type=float,default=ASPECT,help='height / flat-to-flat diameter')
+    parser.add_argument('-d','--device',choices=('auto','cpu','hybrid','cuda'),default='auto')
+    parser.add_argument('-j','--total-threads',type=int,help='CPU thread budget; process sizes sequentially')
+    parser.add_argument('--fp64',action='store_true',help='use full FP64 for layer solves')
     parser.add_argument('--radius-min',type=float,default=.02)
     upper=parser.add_mutually_exclusive_group(required=True)
     upper.add_argument('--radius-max',type=float)
     upper.add_argument('--keq-max',type=float)
-    parser.add_argument('--count',type=int,default=200)
+    parser.add_argument('-N','--count',type=int,default=200)
     parser.add_argument('--average-gib',type=float,default=46)
-    args=parser.parse_args()
+    args=parser.parse_args(argv)
+    if bool(args.out) == bool(args.output):
+        parser.error("supply one output directory with -o DIR or a positional path")
+    args.out = args.output or args.out
+    policy = accuracy_options(parser, args)
+    adaptive = auto_default or args.auto or args.fp64 or any((args.accuracy is not None, args.strict,
+               args.ldr_percent is not None, args.max_grids is not None, args.min_grid))
+    args.accuracy_policy = policy if adaptive else None
+    if not math.isfinite(args.average_gib) or args.average_gib <= 0:
+        parser.error("--average-gib must be positive and finite")
+    if adaptive and available_ram():
+        args.average_gib = min(args.average_gib, available_ram()/GIB)
+    if not all(math.isfinite(v) and v > 0 for v in (args.wavelength,args.index,args.aspect)):
+        parser.error("physical parameters must be positive and finite")
+    if adaptive and args.index == 1:
+        parser.error("relative convergence is undefined at zero scattering")
+    if args.total_threads is not None and args.total_threads < 1:
+        parser.error("thread budget must be positive")
     args.native_blocks = supports_native_blocks(bin_dir / "compact_so3")
-    max_radius=args.radius_max if args.radius_max is not None else args.keq_max*WAVELENGTH/(2*math.pi)
-    if not 0<args.radius_min<max_radius or args.count<2:
+    max_radius=args.radius_max if args.radius_max is not None else args.keq_max*args.wavelength/(2*math.pi)
+    if not math.isfinite(max_radius) or not 0<args.radius_min<max_radius or args.count<2:
         parser.error('invalid size span or node count')
     root=args.out.resolve()
     root.mkdir(exist_ok=True,parents=True)
     with (root/'series.lock').open('a+') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         config=dict(radius_min_um=args.radius_min,radius_max_um=max_radius,count=args.count,
-                    index=INDEX,wavelength_um=WAVELENGTH,aspect=ASPECT,spacing='geometric')
+                    index=args.index,wavelength_um=args.wavelength,aspect=args.aspect,spacing='geometric')
+        if args.fp64:
+            config['precision'] = 'fp64'
         if (root/'settings.json').exists() and read_json(root/'settings.json')!=config:
             raise ValueError('incompatible series settings at output path')
         write(root/'settings.json',config)
         nodes=[]
         for i,r in enumerate(np.geomspace(args.radius_min,max_radius,args.count),1):
-            row=dict(node=i,**physical(float(r)),state='queued')
-            if grids(row['ka_eq'])[0][0]>368:
+            row=dict(node=i,**physical(float(r),args.wavelength,args.aspect),state='queued')
+            if grids(row['ka_eq'])[0][0] > (256 if adaptive else 368):
                 row['state']='requires_higher_order'
             result=root/f'node-{i:03d}'/'result.json'
             if result.exists():
-                row.update(read_json(result))
+                saved = read_json(result)
+                if saved.get('accuracy') == args.accuracy_policy:
+                    if not adaptive:
+                        row.update(saved)
+                    elif saved.get('state') == 'average_converged' and saved.get('output'):
+                        dest = root / saved['output']
+                        files = ['mueller.csv', 'mueller.npz', *(f's{s}p{p}.bin' for s in range(4) for p in (0,1))]
+                        if all((dest / name).is_file() for name in files):
+                            row.update(saved)
             nodes.append(row)
         append_result_index(root,nodes)
         index_lock=threading.Lock()
@@ -264,14 +288,22 @@ def main():
                     append_result_index(root,nodes)
                 print(f"{row['node']}/{args.count} ka_eq={row['ka_eq']:.9g} {row['state']}",flush=True)
             write(root/f'current_{lane}.json',dict(stage='all_supported_nodes_processed'))
-        write(root/'current.json',dict(stage='running',cpu='current_cpu.json',gpu='current_gpu.json'))
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            jobs=[pool.submit(work_lane,lane,[i for i,n in enumerate(nodes)
-                      if (n['ka_eq']<3)==(lane=='cpu')]) for lane in ('cpu','gpu')]
-            for job in jobs:
-                job.result()
+        if args.total_threads or args.device != 'auto':
+            write(root/'current.json',dict(stage='running',execution='sequential_sizes',progress='current_series.json'))
+            work_lane('series',range(len(nodes)))
+        else:
+            write(root/'current.json',dict(stage='running',cpu='current_cpu.json',gpu='current_gpu.json'))
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                jobs=[pool.submit(work_lane,lane,[i for i,n in enumerate(nodes)
+                          if (n['ka_eq']<3)==(lane=='cpu')]) for lane in ('cpu','gpu')]
+                for job in jobs:
+                    job.result()
         counts={key:sum(n['state']==key for n in nodes) for key in sorted({n['state'] for n in nodes})}
-        write(root/'current.json',dict(stage='all_supported_nodes_processed',counts=counts))
+        write(root/'current.json',dict(stage='all_supported_nodes_processed',counts=counts,
+                                       accuracy=args.accuracy_policy))
+        if adaptive:
+            print(f"{root/'sizes.csv'}  {counts}")
+            return 0 if all(row['state']=='average_converged' for row in nodes) else 2
 
 if __name__=='__main__':
-    main()
+    raise SystemExit(main())
