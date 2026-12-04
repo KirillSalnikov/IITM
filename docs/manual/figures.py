@@ -130,5 +130,147 @@ def mbs():
     for a0 in (ax,bx):angular(a0)
     save(fig,"mbs")
 
+def shell_sequence():
+    """Boundary of the intersection of the ball and the prism along each ray."""
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    from matplotlib.colors import to_rgb
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+    v = load("layers.csv")
+    b = v["r"][0]
+    h, side = 1.6495721976846451*b, 2*b/np.sqrt(3)
+    phi, theta = np.meshgrid(np.linspace(0, 2*np.pi, 97), np.linspace(0, np.pi, 81))
+    ux, uy, uz = np.sin(theta)*np.cos(phi), np.sin(theta)*np.sin(phi), np.cos(theta)
+    plane = np.maximum.reduce([ux*np.cos(a)+uy*np.sin(a) for a in np.arange(6)*np.pi/3])
+    boundary = np.minimum(h/np.maximum(np.abs(uz), 1e-12), b/np.maximum(plane, 1e-12))
+    fig = plt.figure(figsize=(7.1, 3.95))
+    grid = fig.add_gridspec(2, 4, height_ratios=[1.15, 1], left=.025, right=.985,
+                            top=.91, bottom=.16, hspace=.0, wspace=.08)
+    previous = 0.
+    vertices = np.pi/6 + np.arange(7)*np.pi/3
+    for col, j in enumerate([0, 6, 14, 24]):
+        r = v["r"][j]
+        ax = fig.add_subplot(grid[0,col], projection="3d", proj_type="ortho")
+        radius = np.minimum(r, boundary)
+        points = np.stack([radius*ux, radius*uy, radius*uz], axis=-1)
+        faces = np.stack([points[:-1,:-1], points[1:,:-1], points[1:,1:], points[:-1,1:]],axis=2)
+        normals = np.cross(faces[:,:,1]-faces[:,:,0], faces[:,:,2]-faces[:,:,0])
+        normals /= np.maximum(np.linalg.norm(normals,axis=-1,keepdims=True),1e-20)
+        light = .72 + .28*np.clip(normals @ np.array([.35,-.4,.84]),-1,1)
+        fresh = (np.linalg.norm(faces.mean(axis=2),axis=-1)>previous) & (j>0)
+        rgb = np.where(fresh[:,:,None], to_rgb("#eea142"), to_rgb("#39a79f"))
+        shape = Poly3DCollection(faces.reshape(-1,4,3), facecolors=(rgb*light[:,:,None]).reshape(-1,3),
+                                 linewidth=0, rasterized=True)
+        ax.add_collection3d(shape)
+        for z in [-h,h]:
+            ax.plot(side*np.cos(vertices),side*np.sin(vertices),z,color="#687779",lw=.55,alpha=.65)
+        for a in vertices[:-1]:
+            ax.plot([side*np.cos(a)]*2,[side*np.sin(a)]*2,[-h,h],color="#687779",lw=.5,alpha=.5)
+        ax.set(xlim=(-side,side),ylim=(-side,side),zlim=(-h,h))
+        ax.set_box_aspect((side,side,h),zoom=1.16)
+        ax.view_init(elev=15,azim=-73); ax.set_axis_off()
+        ax.set_title("Ядро Ми" if not j else f"Слой {j} из 24",fontsize=9,pad=0)
+        bx = fig.add_subplot(grid[1,col],aspect="equal")
+        rect=Rectangle((-side,-h),2*side,2*h,fill=False,lw=1,ec="#687779");bx.add_patch(rect)
+        for rr,face in [(r,"#f2b35e" if j else "#82c9c3"),(previous,"#82c9c3")]:
+            if rr>0:
+                circ=Circle((0,0),rr,color=face,lw=0);bx.add_patch(circ);circ.set_clip_path(rect)
+        outline=Circle((0,0),r,fill=False,ec=blue,lw=.9,ls="--")
+        bx.add_patch(outline);bx.set(xlim=(-h*1.25,h*1.25),ylim=(-h*1.25,h*1.25))
+        bx.set_axis_off();bx.text(.5,-.05,f"$r={r:.2f}$",transform=bx.transAxes,ha="center",fontsize=8)
+        previous=r
+    fig.legend(handles=[Patch(color="#82c9c3",label="Материал предыдущего кадра"),
+                        Patch(color="#f2b35e",label="Добавлено между кадрами"),
+                        Line2D([],[],c=blue,ls="--",label="Текущий радиус")],
+               loc="lower center",ncol=3,frameon=False,fontsize=8)
+    save(fig,"shell_sequence")
+
+def grid_scaling():
+    v=load("size_checks.csv")
+    fig,ax=plt.subplots(2,1,figsize=(7.1,4.55),layout="constrained",sharex=True)
+    for field,label,co in [("L","Порядок L",teal),("nr",r"Радиальные узлы $N_r$",blue),
+                           ("ntheta",r"Полярные узлы $N_\vartheta$",rust)]:
+        ax[0].plot(v["ka"],v[field],color=co,lw=1.7,label=label)
+    ax[0].set(yscale="log",ylabel="Последняя сетка",yticks=[64,128,256,512,1024],
+              yticklabels=["64","128","256","512","1024"])
+    for field,label,co in [("mueller_pct","6 элементов Мюллера",blue),("ldr_pct","LDR(180°)",rust)]:
+        ax[1].plot(v["ka"],v[field],".-",color=co,ms=2.7,lw=.95,label=label)
+    ax[1].axhline(1,ls="--",color="#444",lw=1,label="Допуск 1%")
+    ax[1].set(yscale="log",ylabel="Расхождение, %",xlabel="Размер ka")
+    for a in ax:
+        a.set_xscale("log");a.grid(alpha=.2)
+        a.axvspan(27.3239075,v["ka"].max(),color=rust,alpha=.09)
+        a.set_xlim(.215,84);a.legend(frameon=False,fontsize=8,loc="upper left",ncol=3)
+    ax[0].set_ylim(45,1800)
+    ax[1].set_ylim(5e-4,9)
+    from matplotlib.ticker import FixedLocator,FixedFormatter
+    ticks=[.25,.5,1,2,5,10,20,40,80]
+    ax[1].xaxis.set_major_locator(FixedLocator(ticks))
+    ax[1].xaxis.set_major_formatter(FixedFormatter([str(x) for x in ticks]))
+    save(fig,"grid_scaling")
+
+def resource_scaling():
+    v=load("size_checks.csv")
+    r=np.genfromtxt(data/"block_resources.csv",delimiter=",",names=True,dtype=None,encoding="utf-8")
+    fig,(ax,bx)=plt.subplots(1,2,figsize=(7.1,3.55),layout="constrained")
+    for backend,key,scale,label,co in [
+        ("cpu","maxrss_kib",2**20,"ОЗУ процесса CPU",blue),
+        ("cuda","maxrss_kib",2**20,"ОЗУ процесса CUDA",teal),
+        ("cuda","vram_sample_bytes",2**30,"VRAM процесса CUDA",rust)]:
+        rows=r[r["backend"]==backend]
+        ax.plot(rows["ka"],rows[key]/scale,"o-",ms=3.5,color=co,label=label)
+    ax.plot(v["ka"],v["so3_plan_gib"],"--",color="#70558c",label="ОЗУ среднего, оценка")
+    ax.set(xlabel="Размер ka",ylabel="Память, ГиБ",yscale="log",xlim=(0,80))
+    bx.scatter(v["ka"],v["node_elapsed_s"]/60,s=8,color=blue,label="Размер со всеми сетками")
+    bx.plot(v["ka"],v["final_average_s"]/60,".",ms=2.7,color=teal,label="Среднее на последней сетке")
+    bx.set(xlabel="Размер ka",ylabel="Время, мин",yscale="log",xlim=(0,80))
+    for a in (ax,bx):
+        a.legend(frameon=False,fontsize=7.5,loc="upper left");a.grid(alpha=.2)
+    save(fig,"resource_scaling")
+
+
+def axis_sensitivity():
+    v = np.genfromtxt(data/"axis_checks.csv", delimiter=",", names=True, dtype=None, encoding="utf-8")
+    fig, ax = plt.subplots(figsize=(7.1,2.25),layout="constrained")
+    sizes = np.unique(v["ka"])
+    for j,(key,label,co) in enumerate([("L","Порядок L",teal),("nr",r"Радиальные узлы $N_r$",blue),
+                                        ("ntheta",r"Полярные узлы $N_\vartheta$",rust)]):
+        heights=[]
+        for ka in sizes:
+            rows=v[(v["ka"]==ka)&(v["axis"]==key)]
+            if len(rows)>1:
+                rows=rows[rows["L"]==54]
+            assert len(rows)==1
+            heights.append(max(rows["mueller_pct"][0],rows["ldr_pct"][0]))
+        ax.bar(np.arange(3)+(j-1)*.23,heights,width=.21,color=co,label=label)
+    ax.axhline(1,lw=.9,ls="--",color="#414e51")
+    ax.set(yscale="log",ylim=(.0005,25),ylabel="Большее расхождение, %",xticks=np.arange(3),
+           xticklabels=[f"ka = {x:.2f}" for x in sizes])
+    ax.legend(loc="upper left",frameon=False,ncol=3,fontsize=7.8)
+    ax.grid(axis="y",alpha=.22)
+    save(fig,"axis_sensitivity")
+
+def absorbing_column():
+    import csv
+    with (data/"absorbing_column.csv").open() as stream:
+        samples = list(csv.DictReader(stream))
+    fig, axes = charts(size=(7.1,2.4))
+    for method, label, color in [("radial","Радиальная компонента",rust),
+                                 ("face-normal","Нормаль к грани",teal)]:
+        rows = [r for r in samples if r["method"] == method]
+        for ax, metric in zip(axes, ("mueller_pct","ldr_pct")):
+            ax.plot([int(r["upper_L"]) for r in rows], [float(r[metric]) for r in rows],
+                    "-o", ms=4, color=color, label=label)
+    axes[0].set_ylabel("Максимум по углам, % от M11")
+    axes[1].set_ylabel("Изменение LDR при 180°, %")
+    for ax in axes:
+        ax.set(xlabel="Уточнённый порядок L (шаг 8)", xticks=[56,64,72], ylim=(0,None))
+        ax.axhline(1,lw=.8,ls="--",color="#414e51")
+        ax.grid(alpha=.22)
+    axes[0].legend(frameon=False,fontsize=7)
+    save(fig,"absorbing_column")
+
 if __name__=="__main__":
     geometry();structure();scattering();convergence();sizes();timings();layers();mbs()
+    shell_sequence();grid_scaling();resource_scaling();axis_sensitivity()
+    absorbing_column()

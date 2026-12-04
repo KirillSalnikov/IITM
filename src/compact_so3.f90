@@ -28,10 +28,11 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
  integer::saved_order,nr,ntheta,sector,parity,done
  integer(8)::pos,bytes,idx
  integer,allocatable::degree(:),azimuth(:),pol(:)
- real(8)::ka,ri,aspect
+ real(8)::ka,aspect
+ character(96)::ri,first_ri
  character(512)::line
  character(16)::magic,block_name,first_magic
- real(8)::physics(3)
+ real(8)::physics(2)
  integer::grid(2)
  complex(8),allocatable::tile(:,:)
  complex(8)::z
@@ -58,11 +59,11 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
         form='unformatted',status='old',action='read')
    call read_line(unit,line)
    read(line,*)magic,ka,ri,aspect,saved_order,nr,ntheta,sector,parity,nm
-   if(magic/='IITMHEX1'.and.magic/='IITMHEX2') error stop 'wrong IITM block format'
+   if(magic/='IITMHEX1'.and.magic/='IITMHEX2'.and.magic/='IITMFAC1'.and.magic/='IITMFAC2') error stop 'wrong IITM block format'
    if(s==0.and.p==0)then
-    first_magic=magic; physics=[ka,ri,aspect]; grid=[nr,ntheta]
+    first_magic=magic; physics=[ka,aspect]; first_ri=ri; grid=[nr,ntheta]
    endif
-   if(magic/=first_magic.or.any(physics/=[ka,ri,aspect]).or.any(grid/=[nr,ntheta]))error stop 'incompatible blocks'
+   if(magic/=first_magic.or.ri/=first_ri.or.any(physics/=[ka,aspect]).or.any(grid/=[nr,ntheta]))error stop 'incompatible blocks'
    call read_line(unit,line)
    read(line,*)done
    inquire(unit=unit,pos=pos,size=bytes)

@@ -42,8 +42,13 @@ def available_ram():
                     if line.startswith('MemAvailable:'))) * 1024
 
 
-def worker_ram(L, ntheta):
+def worker_ram(L, ntheta, layer_rule="radial"):
     modes = max(mode_counts(L))
+    if layer_rule == "face-normal":
+        # Angular components include tangential, radial and one auxiliary monopole.
+        k = 2*modes + 1
+        matrices = 3*k*k + 3*k*modes + 3*modes*modes
+        return 16*matrices + 96*modes*max(ntheta, 12*L+96, 256) + GIB//2
     return 128*modes**2 + 24*modes*ntheta + GIB//2
 
 
@@ -62,7 +67,7 @@ def cpu_workers(device, x, L, ntheta):
 def accuracy_flags(parser):
     group = parser.add_argument_group("adaptive grid and convergence")
     group.add_argument("-e", "--accuracy", type=float, metavar="PERCENT",
-                       help="maximum change of six Mueller elements and backscatter LDR (default 1%%)")
+                       help="maximum change of Mueller elements and backscatter LDR (default 1%%)")
     group.add_argument("--strict", action="store_true", help="require two consecutive passing refinements")
     group.add_argument("--ldr-percent", type=float, help="optionally tighten the relative backscatter LDR tolerance")
     group.add_argument("--min-grid", nargs=3, type=int, metavar=("L", "NR", "NTHETA"),

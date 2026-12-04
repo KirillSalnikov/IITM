@@ -66,14 +66,14 @@ Device &device() {
 }
 } // namespace
 namespace {
-void factor_solve(Device &d, Buffer<C> &den, Buffer<C> &rhs, int n) {
+void factor_solve(Device &d, Buffer<C> &den, Buffer<C> &rhs, int n, int columns) {
     int work = 0;
     d.piv.reserve(n);
     CHECK(cusolverDnZgetrf_bufferSize(d.solver, n, n, den.p, n, &work));
     d.work.reserve(work);
     CHECK(cusolverDnZgetrf(d.solver, n, n, den.p, n, d.work.p, d.piv.p, d.info.p));
     d.check_info();
-    CHECK(cusolverDnZgetrs(d.solver, CUBLAS_OP_N, n, n, den.p, n, d.piv.p, rhs.p, n, d.info.p));
+    CHECK(cusolverDnZgetrs(d.solver, CUBLAS_OP_N, n, columns, den.p, n, d.piv.p, rhs.p, n, d.info.p));
     d.check_info();
 }
 void multiply(Device &d, int n, const Buffer<C> &a, const Buffer<C> &b, Buffer<C> &c, double alpha,
@@ -91,7 +91,7 @@ void cuda_solve(Matrix &a, Matrix &rhs) {
     auto &d = device();
     d.upload(d.a, a);
     d.upload(d.b, rhs);
-    factor_solve(d, d.a, d.b, a.n);
+    factor_solve(d, d.a, d.b, a.n, rhs.columns());
     d.download(rhs, d.b);
 }
 // Keep the second solve and its three products on the device. Only three
@@ -105,7 +105,7 @@ void cuda_update(Matrix &T, const Matrix &hh, const Matrix &jh, const Matrix &hj
     identity<<<256, 256>>>(d.c.p, n);
     CHECK(cudaGetLastError());
     multiply(d, n, d.a, d.b, d.c, -1., 1.);
-    factor_solve(d, d.c, d.a, n);
+    factor_solve(d, d.c, d.a, n, n);
     d.upload(d.b, jh);
     multiply(d, n, d.b, d.a, d.c, 1., 0.);
     d.upload(d.a, hj);

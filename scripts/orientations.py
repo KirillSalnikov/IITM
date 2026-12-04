@@ -1,6 +1,7 @@
 """Evaluate saved IITM blocks for fixed ZYZ Euler angles or a uniform orientation sample."""
 
 import argparse
+import json
 from itertools import groupby
 from pathlib import Path
 
@@ -69,7 +70,7 @@ def scattered(folder, incident, tile):
         for _, modes, matrix, mirrored in group:
             l, m, pol = modes.T
             ids = 2*(l*(l+1)+m-1)+pol
-            sign = np.where(mirrored & (pol == 1), -1, 1)
+            sign = np.where(mirrored & ((pol+m) % 2 == 1), -1, 1)
             rhs = incident[:, ids, :].transpose(1, 0, 2).reshape(len(ids), 2*nr)
             sources.append(rhs*sign[:, None])
             partners.append((ids, sign))
@@ -85,10 +86,23 @@ def scattered(folder, incident, tile):
     return out
 
 
+def shape_metadata(folder):
+    for path in (folder/"mesh.json", folder.parent/"input.json"):
+        if path.is_file():
+            return json.loads(path.read_text()).get("shape")
+    return None
+
+
 def evaluate(folder, rotations, angles, wavelength, batch=64, tile=256):
     rotations = np.asarray(rotations).reshape(-1, 3, 3)
-    with (folder / "s0p0.bin").open("rb") as f:
-        order = int(f.readline().split()[4])
+    if (folder/"mesh.json").exists():
+        order = json.loads((folder/"mesh.json").read_text())["grid"][0]
+    else:
+        with (folder / "s0p0.bin").open("rb") as f:
+            order = int(f.readline().split()[4])
+    shape = shape_metadata(folder)
+    if shape:
+        rotations = rotations @ np.array(shape["body_axes_in_obj"]).T
     theta = np.deg2rad(angles)
     rays = np.column_stack((np.sin(theta), 0*theta, np.cos(theta)))
     tangent = np.stack((np.column_stack((np.cos(theta), 0*theta, -np.sin(theta))),
@@ -145,7 +159,8 @@ def main():
         if n <= 0 or n & (n-1):
             parser.error("--orientations must be a positive power of two")
         u = qmc.Sobol(3, scramble=True, seed=args.seed).random_base2(n.bit_length()-1)
-        euler = np.column_stack((2*np.pi*u[:, 0], np.arccos(2*u[:, 1]-1), np.pi/3*u[:, 2]))
+        period = 2*np.pi if shape_metadata(args.folder) else np.pi/3
+        euler = np.column_stack((2*np.pi*u[:, 0], np.arccos(2*u[:, 1]-1), period*u[:, 2]))
         rot = Rotation.from_euler("ZYZ", euler).as_matrix()
     result = evaluate(args.folder, rot, args.angles, args.wavelength, args.batch, args.tile)
     if not np.isfinite(result).all():

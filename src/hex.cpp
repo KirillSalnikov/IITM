@@ -1,3 +1,4 @@
+#include "dense_layer.hpp"
 // Invariant imbedding of a homogeneous regular hexagonal prism, in units k=1.
 // Derived from the shell recursion of TransitionMatrices.jl (see accompanying MIT notice).
 #include "special.hpp"
@@ -17,6 +18,9 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 struct Geometry {
     double side, apothem, halfheight, index;
+    double kappa = 0.;
+    bool face_normal = false;
+    int polar_nodes = 0;
 };
 // A panel always starts from the same Gauss rule on [0,1] for its node count.
 const Grid &unit_panel(int nodes) {
@@ -61,14 +65,31 @@ Grid panels(int count, std::vector<double> cuts, bool smooth) {
     }
     return g;
 }
+// Allocate polar panels by angular width. At high degree the waves oscillate in
+// theta, including near the poles where a small interval in cos(theta) can cover
+// many angular wavelengths. The integration measure remains d(cos(theta)).
+Grid normal_polar_panels(int count, std::vector<double> cuts) {
+    for (double &mu : cuts)
+        mu = std::acos(std::clamp(-mu, -1., 1.));
+    auto grid = panels(count, cuts, true);
+    for (size_t i = 0; i < grid.x.size(); ++i) {
+        const double theta = grid.x[i];
+        grid.w[i] *= std::sin(theta);
+        grid.x[i] = -std::cos(theta);
+    }
+    return grid;
+}
 Grid polar_grid(const Geometry &g, double r, int nt) {
     std::vector<double> cuts{-1., 0.};
+    if (g.face_normal)
+        for (double d : {g.side, g.apothem})
+            cuts.push_back(-g.halfheight / std::hypot(g.halfheight, d));
     if (g.halfheight < r)
         cuts.push_back(-g.halfheight / r);
     for (double d : {g.side, g.apothem})
         if (d < r)
             cuts.push_back(-std::sqrt(std::max(0., 1 - d * d / (r * r))));
-    auto half = panels(nt / 2, cuts, true);
+    auto half = g.face_normal ? normal_polar_panels(nt / 2, cuts) : panels(nt / 2, cuts, true);
     // Keep the original panel abscissae and weights. Outside the prism all
     // material Fourier coefficients vanish, for every pair of modes.
     size_t kept = 0;
@@ -113,6 +134,7 @@ struct Basis {
     std::vector<Mode> ms;
     std::vector<int> original, mirror;
     int eigen;
+    Matrix contact{0};  // Per-basis projected face-normal contact term.
 };
 Basis basis(const std::vector<Mode> &all, int eigen) {
     Basis out{{}, {}, {}, eigen};
@@ -175,9 +197,9 @@ std::pair<int, int> harmonic_support(const std::vector<double> &f, int nt) {
 // Assemble the material entries for a range of outgoing modes. A material
 // entry is diagonal in the local tangential/radial components, also after
 // projecting onto either vertical-mirror eigenbasis.
-template <class Consume>
-void material_rows(const Basis &bset, const Angular &a, const std::vector<double> &f,
-                   const std::vector<double> &norm, const Geometry &g, double r, double dr, int first,
+template <class Scalar, class Consume>
+void material_rows_eps(const Basis &bset, const Angular &a, const std::vector<double> &f,
+                   const std::vector<double> &norm, Scalar epsilon, double r, double dr, int first,
                    int last, Consume consume, bool symmetric = false) {
     const auto &ms = bset.ms;
     const int n = ms.size(), nt = a.half;
@@ -219,19 +241,32 @@ void material_rows(const Basis &bset, const Angular &a, const std::vector<double
                 rad += sign * rr;
                 cross += sign * cc;
             }
-            double scale =
-                pair_norm(bset, i, j) * dr * r * r * (g.index * g.index - 1) * 6 / M_PI * norm[i] * norm[j];
+            Scalar scale =
+                pair_norm(bset, i, j) * dr * r * r * (epsilon - 1.) * 6. / M_PI * norm[i] * norm[j];
             Z u[2][2]{};
             u[0][0] = scale * (row.pol == col.pol ? Z(diag) : ((row.pol == 0 ? -I : I) * cross));
             if (row.pol && col.pol)
                 u[1][1] = scale * rad * std::sqrt(double(row.l * (row.l + 1)) * double(col.l * (col.l + 1))) /
-                          (g.index * g.index);
+                          epsilon;
             consume(i, j, u[0][0], u[1][1]);
         }
     }
 }
 
+template <class Consume>
+void material_rows(const Basis &bset, const Angular &a, const std::vector<double> &f,
+                   const std::vector<double> &norm, const Geometry &g, double r, double dr, int first,
+                   int last, Consume consume, bool symmetric = false) {
+    if (g.kappa == 0.) {
+        material_rows_eps(bset,a,f,norm,g.index*g.index,r,dr,first,last,consume,symmetric);
+    } else {
+        const Z n(g.index,g.kappa);
+        material_rows_eps(bset,a,f,norm,n*n,r,dr,first,last,consume,symmetric);
+    }
+}
+
 #include "standing.hpp"
+#include "prism_normal.hpp"
 
 // Let V=wU and let H,J be the block-diagonal outgoing and regular waves.
 // For all incident modes together, solve for X from
@@ -299,8 +334,12 @@ void action_layer(Matrix &T, const Basis &bset, const Geometry &g, const Angular
     product(T, outgoing, next, 1., 1.);
     T.a.swap(next.a);
 }
-bool layer(Matrix &T, const Basis &bset, const Geometry &g, const Grid &theta, const Angular &a, int L,
+bool layer(Matrix &T, Basis &bset, const Geometry &g, const Grid &theta, const Angular &a, int L,
            double r, double dr, bool gpu, bool resident, bool first_layer, bool checkpoint, bool reuse_angles) {
+    if (g.face_normal) {
+        prism_trace(T, bset, g, theta, a, L, r, dr, gpu);
+        return true;
+    }
     const auto &ms = bset.ms;
     const Z I(0, 1);
     const int n = T.n, k = ms.back().offset + ms.back().components();
@@ -347,56 +386,9 @@ bool layer(Matrix &T, const Basis &bset, const Geometry &g, const Grid &theta, c
         action_layer(T, bset, g, a, f, norm, waves, r, dr);
         return true;
     }
-    Matrix q(k);
-    {
-        Matrix den(k);
-        material_rows(bset, a, f, norm, g, r, dr, 0, n, [&](int i, int j, Z tangential, Z radial) {
-            const auto row = ms[i], col = ms[j];
-            for (int h = 0; h < row.components(); h++)
-                for (int b = 0; b < col.components(); b++) {
-                    Z v = (h == 0 ? tangential : radial);
-                    q(row.offset + h, col.offset + b) = (h == b ? v : Z{});
-                    den(row.offset + h, col.offset + b) = Z(i == j && h == b) - v * waves[j].g[h][b];
-                }
-        });
-        solve(den, q, gpu); // q=(1-dr*U*G)^(-1) dr*U. G is applied in 1x1 / 2x2 blocks above.
-    }
-    Matrix jj(n), jh(n), hj(n), hh(n);
-#pragma omp parallel for schedule(static)
-    for (int j = 0; j < n; j++)
-        for (int i = 0; i < n; i++) {
-            const auto &a = waves[i];
-            const auto &b = waves[j];
-            Z vjj = 0, vjh = 0, vhj = 0, vhh = 0;
-            for (int h = 0; h < ms[i].components(); h++)
-                for (int z = 0; z < ms[j].components(); z++) {
-                    Z v = I * q(ms[i].offset + h, ms[j].offset + z);
-                    vjj += a.j[h] * v * b.j[z];
-                    vjh += a.j[h] * v * b.h[z];
-                    vhj += a.h[h] * v * b.j[z];
-                    vhh += a.h[h] * v * b.h[z];
-                }
-            jj(i, j) = vjj;
-            jh(i, j) = vjh + Z(i == j);
-            hj(i, j) = vhj + Z(i == j);
-            hh(i, j) = vhh;
-        }
-    std::vector<Z>().swap(q.a);
-#ifdef WITH_CUDA
-    if (gpu) {
-        cuda_update(T, hh, jh, hj, jj);
-        return true;
-    }
-#endif
-    Matrix den(n);
-    for (int i = 0; i < n; i++)
-        den(i, i) = 1.;
-    product(T, hh, den, -1., 1.);
-    std::vector<Z>().swap(hh.a);
-    solve(den, T, gpu);
-    product(jh, T, den, 1., 0.);
-    product(den, hj, jj, 1., 1.);
-    T.a.swap(jj.a);
+    dense_layer(T, ms, waves, gpu, [&](auto consume) {
+        material_rows(bset, a, f, norm, g, r, dr, 0, n, consume);
+    });
     return true;
 }
 // A CPU worker can resume the balanced standing-wave columns directly between
@@ -452,17 +444,27 @@ int main(int argc, char **argv) try {
     if (argc != 12 && argc != 13)
         throw std::runtime_error(
             "usage: ka index aspect L Nr Ntheta sector parity cpu|cuda folder stop_after_layer [fitted]");
-    double ka = std::stod(argv[1]), ri = std::stod(argv[2]), aspect = std::stod(argv[3]);
+    double ka = std::stod(argv[1]), aspect = std::stod(argv[3]);
+    const Z ri = material_index(argv[2]);
+    if (ri.imag() && std::getenv("IITM_FAST_LAYERS"))
+        throw std::invalid_argument("absorbing media require complex FP64 layers");
     int L = std::stoi(argv[4]), nr = std::stoi(argv[5]), nt = std::stoi(argv[6]);
     int sector = std::stoi(argv[7]), parity = std::stoi(argv[8]), stop = std::stoi(argv[11]);
     std::string backend = argv[9];
-    if (!(ka > 0 && ri > 0 && aspect > 0 && std::isfinite(ka + ri + aspect)) || L < 1 || L > 368 || nr < 1 ||
+    if (!(ka > 0 && aspect > 0 && std::isfinite(ka + aspect)) || L < 1 || L > 368 || nr < 1 ||
         nt < 2 || nt % 2 || sector < 0 || sector > 5 || parity < 0 || parity > 1 ||
         (backend != "cpu" && backend != "cuda") || stop < 1)
         throw std::runtime_error("invalid parameters");
     if (L > 256 && (!std::getenv("IITM_FAST_LAYERS") || std::getenv("IITM_CUDA_REFERENCE") ||
                     std::getenv("IITM_FULL_Q") || std::getenv("IITM_COMPLEX_ACTION")))
         throw std::invalid_argument("large orders require --fast-layers");
+    const char *selected_rule = std::getenv("IITM_LAYER_RULE");
+    std::string rule = selected_rule ? selected_rule : "radial";
+    if (rule != "radial" && rule != "face-normal")
+        throw std::invalid_argument("unknown IITM_LAYER_RULE");
+    const bool face_normal = rule == "face-normal";
+    if (face_normal && !ri.imag())
+        throw std::invalid_argument("face-normal layers require a passive absorbing index");
     bool fitted = argc == 13;
     if (fitted && std::string(argv[12]) != "fitted")
         throw std::runtime_error("unknown quadrature");
@@ -473,10 +475,10 @@ int main(int argc, char **argv) try {
     const std::string id = "s" + std::to_string(sector) + "p" + std::to_string(parity);
     FileLock lock(dir / (id + ".lock"));
     std::ostringstream key;
-    key << std::setprecision(17) << (fitted ? "IITMHEX2 " : "IITMHEX1 ") << ka << ' ' << ri << ' ' << aspect
+    key << std::setprecision(17) << (face_normal ? "IITMFAC" : "IITMHEX") << (fitted ? "2 " : "1 ") << ka << ' ' << index_token(ri) << ' ' << aspect
         << ' ' << L << ' ' << nr << ' ' << nt << ' ' << sector << ' ' << parity << ' ' << n;
     double flat = ka * std::cbrt(4 * M_PI / (3 * (std::sqrt(3.) / 2) * aspect));
-    Geometry g{flat / std::sqrt(3.), flat / 2, flat * aspect / 2, ri};
+    Geometry g{flat / std::sqrt(3.), flat / 2, flat * aspect / 2, ri.real(), ri.imag(), face_normal, nt};
     double rmin = std::min(g.halfheight, g.apothem);
     Grid radii, theta;
     if (fitted) {
@@ -560,7 +562,7 @@ int main(int argc, char **argv) try {
             tab = angular(ms, theta);
         const bool checkpoint = (rad + 1) % checkpoint_every == 0 || rad + 1 == std::min(nr, stop);
         const bool save_work = native_packet && checkpoint && rad + 1 < std::min(nr, stop);
-        auto advance = [&](Matrix &part, const Basis &b, StandingBlock &chart) {
+        auto advance = [&](Matrix &part, Basis &b, StandingBlock &chart) {
             if (standing && part.n) {
                 chart.advance(part, b, g, theta, tab, L, radii.x[rad], radii.w[rad]);
                 if (save_work) {

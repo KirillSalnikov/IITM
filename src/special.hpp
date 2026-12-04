@@ -1,5 +1,5 @@
 #pragma once
-#include "dense.hpp"
+#include "material.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -55,9 +55,9 @@ struct Angular {
     std::vector<double> d, pi, tau;
     int half;
 };
-inline Angular angular(const std::vector<Mode> &modes, const Grid &theta) {
+inline Angular angular(const std::vector<Mode> &modes, const Grid &theta, bool half_sphere = true) {
     Angular a;
-    a.half = theta.x.size() / 2;
+    a.half = half_sphere ? theta.x.size() / 2 : theta.x.size();
     size_t len = modes.size() * a.half;
     a.d.resize(len);
     a.pi.resize(len);
@@ -213,4 +213,31 @@ inline Z mie(int l, int pol, double x, double n) {
     double jn = std::sph_bessel(l, n * x), dn = std::sph_bessel(l - 1, n * x) - l * jn / (n * x);
     double f = pol == 0 ? n : 1 / n;
     return -(f * dn * j - jn * dj) / (f * dn * Z(j, y) - jn * Z(dj, dy));
+}
+
+// psi_l'(z)/psi_l(z) = (l+1)/z - j_(l+1)(z)/j_l(z).
+// Evaluate the Bessel ratio as a continued fraction by modified Lentz iteration.
+// This avoids exponential overflow of the individual functions inside a lossy core.
+inline Z mie(int l, int pol, double x, Z n) {
+    if (n.imag() == 0.) return mie(l, pol, x, n.real());
+    const Z z = n*x;
+    Z c = (2.*l+3.)/z, fraction = c, d = 0.;
+    for (int step=1; step<=100000; ++step) {
+        const Z b = (2.*(l+step)+3.)/z;
+        c = b - 1./c;
+        d = b - d;
+        if (std::abs(c)<1e-150) c=1e-150;
+        if (std::abs(d)<1e-150) d=1e-150;
+        d = 1./d;
+        const Z delta = c*d;
+        fraction *= delta;
+        if (std::abs(delta-1.)<2e-15) {
+            const Z log_deriv = (l+1.)/z - 1./fraction;
+            const Z boundary = (pol == 0 ? n : 1./n) * log_deriv;
+            const double j=std::sph_bessel(l,x), y=std::sph_neumann(l,x);
+            const double dj=std::sph_bessel(l-1,x)-l*j/x, dy=std::sph_neumann(l-1,x)-l*y/x;
+            return -(boundary*j-dj)/(boundary*Z(j,y)-Z(dj,dy));
+        }
+    }
+    throw std::runtime_error("Mie logarithmic derivative did not converge");
 }

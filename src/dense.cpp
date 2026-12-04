@@ -13,6 +13,8 @@ void cuda_solve(Matrix &, Matrix &);
 
 #endif
 void solve(Matrix &a, Matrix &rhs, bool gpu) {
+    if (a.columns() != a.n || rhs.n != a.n)
+        throw std::invalid_argument("LU and right-hand side dimensions differ");
     if (gpu) {
 #ifdef WITH_CUDA
         cuda_solve(a, rhs);
@@ -21,8 +23,6 @@ void solve(Matrix &a, Matrix &rhs, bool gpu) {
         throw std::runtime_error("build with CUDA=1");
 #endif
     }
-    if (a.columns() != a.n || rhs.n != a.n)
-        throw std::invalid_argument("LU and right-hand side dimensions differ");
     int n = a.n, columns = rhs.columns(), info;
     std::vector<int> piv(n);
     zgesv_(&n, &columns, a.a.data(), &n, piv.data(), rhs.a.data(), &n, &info);

@@ -1,4 +1,5 @@
-"""Resumable logarithmic size sweep for the fixed SciIce column."""
+"""Resumable logarithmic size sweep for a prism or an imported OBJ particle."""
+from material import passive_index, is_absorbing, layer_flags, check_layer_rule
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
 import csv
@@ -96,7 +97,7 @@ def run_node_grids(root, row, qualified, args, last_sizes, folder, average_pool)
         device = args.device
     elif policy and x > 95:
         device = 'hybrid'
-    opts=SimpleNamespace(ka=x,index=getattr(args,'index',INDEX),aspect=getattr(args,'aspect',ASPECT),
+    opts=SimpleNamespace(ka=x,layer_rule=getattr(args,"layer_rule","radial"),index=getattr(args,'index',INDEX),aspect=getattr(args,'aspect',ASPECT),
                          wavelength=getattr(args,'wavelength',WAVELENGTH),
                          device=device,threads=4,total_threads=getattr(args,'total_threads',None) or (8 if lane=='cpu' else 16),
                          gpu_host_threads=4,fast_layers=not getattr(args,"fp64",False),chunk=32 if x<95 else 64,
@@ -117,9 +118,21 @@ def run_node_grids(root, row, qualified, args, last_sizes, folder, average_pool)
         if L>368:
             break
         opts.cpu_workers=cpu_workers(device, x, L, nt)
+        if opts.layer_rule == "face-normal":
+            ram = available_ram()
+            per_worker = worker_ram(L,nt,opts.layer_rule)
+            host_gpu_worker = int(device == "hybrid")
+            if ram and ram < (1+host_gpu_worker)*per_worker:
+                row["reason"] = "worker_memory_limit"
+                break
+            if ram:
+                opts.cpu_workers = min(opts.cpu_workers, ram//per_worker-host_gpu_worker)
         matrix_only = L>256 or so3_ram(L, args.native_blocks)>args.average_gib*GIB
         if policy and matrix_only:
             row['reason'] = 'average_memory_limit' if L <= 256 else 'angular_order_limit'
+            break
+        if L>256 and args.fp64:
+            row['reason']='angular_order_limit'
             break
         if matrix_only and previous is not None:
             break
@@ -157,7 +170,7 @@ def run_node_grids(root, row, qualified, args, last_sizes, folder, average_pool)
                 next_L, _, next_nt = cases[1]
                 next_workers = cpu_workers(device, x, next_L, next_nt)
                 if (next_L <= 256 and so3_ram(next_L, True) <= args.average_gib*GIB
-                        and so3_ram(L, True) + (1+next_workers)*worker_ram(next_L, next_nt) < available_ram()):
+                        and so3_ram(L, True) + (1+next_workers)*worker_ram(next_L, next_nt, opts.layer_rule) < available_ram()):
                     background = average_pool
             pending = previous if isinstance(previous, Future) else None
             data=run_case(list(case),SimpleNamespace(**vars(opts)),folder,qualified,background,pending)
@@ -202,15 +215,65 @@ def run_node_grids(root, row, qualified, args, last_sizes, folder, average_pool)
     write(folder/'result.json',row)
 
 
+def obj_series(root, args, geometry, policy, max_radius):
+    from run import main as solve
+    nodes = [dict(node=i,radius_eq_um=float(r),ka_eq=2*math.pi*r/args.wavelength,state="queued")
+             for i,r in enumerate(np.geomspace(args.radius_min,max_radius,args.count),1)]
+    common = ["--shape", str(args.shape), "--symmetry", args.symmetry, "--auto",
+              "-n",str(args.index),"-w",str(args.wavelength),"-d",args.device,
+              "-e",str(policy["percent"]),"--ldr-percent",str(policy["ldr_percent"]),
+              "--average-gib",str(args.average_gib)]
+    common.extend(["--layer-rule",args.layer_rule])
+    if args.strict: common.append("--strict")
+    if args.fp64: common.append("--fp64")
+    if args.total_threads: common.extend(["-j",str(args.total_threads)])
+    if args.min_grid: common.extend(["--min-grid",*map(str,args.min_grid)])
+    if args.max_grids: common.extend(["--max-grids",str(args.max_grids)])
+    append_result_index(root,nodes)
+    for row in nodes:
+        folder=root/f"node-{row['node']:03d}"
+        result=folder/"result.json"
+        if result.exists():
+            saved=read_json(result)
+            if saved.get("accuracy")==policy and saved.get("state")=="average_converged":
+                dest=root/saved["output"]
+                if (dest/"mueller.npz").exists() and (dest/"mueller.csv").exists():
+                    if geometry[2]["backend"]=="mesh":
+                        from mesh_run import layouts, block_path
+                        expected=[block_path(dest,s,p) for s,p,_ in layouts(saved["L"],geometry[2])]
+                    else:
+                        expected=[dest/f"s{s}p{p}.bin" for s in range(4) for p in (0,1)]
+                    if all(file.is_file() for file in expected):
+                        row.update(saved)
+                        append_result_index(root,nodes)
+                        continue
+        solve([*common,"-k",str(row["ka_eq"]),"-o",str(folder)],prepared_geometry=geometry)
+        status=read_json(folder/"status.json")
+        row.update(accuracy=policy,state="average_converged" if status["stage"]=="converged" else "average_computed_refinement_open", reason=status["reason"])
+        if status["output"]:
+            dest=folder/status["output"]
+            row["output"]=str(dest.relative_to(root))
+            row["L"],row["nr"],row["ntheta"]=read_json(dest/"summary.json")["case"]
+        if status["comparisons"]:
+            last=status["comparisons"][-1]
+            row["max_mueller_delta_pct"]=(last["max_16_over_M11_pct"] if "max_16_over_M11_pct" in last else 100*max(last["max_diff_over_reference_M11"]))
+            if last["relative_LDR_180"] is not None:
+                row["relative_LDR_delta_pct"]=100*last["relative_LDR_180"]
+        write(result,row)
+        append_result_index(root,nodes)
+    return 0 if all(row["state"]=="average_converged" for row in nodes) else 2
+
+
 def main(argv=None, auto_default=False):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out', nargs='?', type=Path)
     parser.add_argument('-o','--output',type=Path)
     parser.add_argument('--auto', action='store_true', help='refine each size to the requested accuracy')
     accuracy_flags(parser)
-    parser.add_argument('-n','--index',type=float,default=INDEX)
+    parser.add_argument('-n','--index',type=passive_index,default=INDEX,help='passive index, e.g. 1.3116+10i')
     parser.add_argument('-w','--wavelength',type=float,default=WAVELENGTH,help='vacuum wavelength in micrometres')
-    parser.add_argument('-a','--aspect',type=float,default=ASPECT,help='height / flat-to-flat diameter')
+    from mesh_run import prepare, shape_flags
+    shape_flags(parser, ASPECT)
     parser.add_argument('-d','--device',choices=('auto','cpu','hybrid','cuda'),default='auto')
     parser.add_argument('-j','--total-threads',type=int,help='CPU thread budget; process sizes sequentially')
     parser.add_argument('--fp64',action='store_true',help='use full FP64 for layer solves')
@@ -220,19 +283,23 @@ def main(argv=None, auto_default=False):
     upper.add_argument('--keq-max',type=float)
     parser.add_argument('-N','--count',type=int,default=200)
     parser.add_argument('--average-gib',type=float,default=46)
+    layer_flags(parser)
     args=parser.parse_args(argv)
     if bool(args.out) == bool(args.output):
         parser.error("supply one output directory with -o DIR or a positional path")
     args.out = args.output or args.out
+    geometry = prepare(args, parser)
+    check_layer_rule(parser,args,geometry)
     policy = accuracy_options(parser, args)
     adaptive = auto_default or args.auto or args.fp64 or any((args.accuracy is not None, args.strict,
                args.ldr_percent is not None, args.max_grids is not None, args.min_grid))
+    args.fp64 = args.fp64 or is_absorbing(args.index)
     args.accuracy_policy = policy if adaptive else None
     if not math.isfinite(args.average_gib) or args.average_gib <= 0:
         parser.error("--average-gib must be positive and finite")
     if adaptive and available_ram():
         args.average_gib = min(args.average_gib, available_ram()/GIB)
-    if not all(math.isfinite(v) and v > 0 for v in (args.wavelength,args.index,args.aspect)):
+    if not all(math.isfinite(v) and v > 0 for v in (args.wavelength,args.aspect)):
         parser.error("physical parameters must be positive and finite")
     if adaptive and args.index == 1:
         parser.error("relative convergence is undefined at zero scattering")
@@ -248,11 +315,20 @@ def main(argv=None, auto_default=False):
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         config=dict(radius_min_um=args.radius_min,radius_max_um=max_radius,count=args.count,
                     index=args.index,wavelength_um=args.wavelength,aspect=args.aspect,spacing='geometric')
+        if geometry:
+            config["shape"] = geometry[2]
+            config.pop("aspect")
+        if args.layer_rule != 'radial':
+            config['layer_rule'] = args.layer_rule
         if args.fp64:
             config['precision'] = 'fp64'
         if (root/'settings.json').exists() and read_json(root/'settings.json')!=config:
             raise ValueError('incompatible series settings at output path')
+        if geometry and not (root/'settings.json').exists() and any(root.glob('node-*')):
+            parser.error("unidentified previous series at output path")
         write(root/'settings.json',config)
+        if geometry:
+            return obj_series(root,args,geometry,policy,max_radius)
         nodes=[]
         for i,r in enumerate(np.geomspace(args.radius_min,max_radius,args.count),1):
             row=dict(node=i,**physical(float(r),args.wavelength,args.aspect),state='queued')

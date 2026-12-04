@@ -1,5 +1,6 @@
-"""Run independent hexagonal IITM blocks and analytically average their Mueller matrix."""
+"""Compute the IITM T matrix and its orientation average for a built-in prism or a closed OBJ particle."""
 
+from material import passive_index, is_absorbing, layer_flags, check_layer_rule
 import argparse
 import copy
 import concurrent.futures
@@ -56,8 +57,8 @@ def checkpoint(folder, key, case, args):
     L, nr, nt = case
     s, p = key
     if (
-        header[0] != b"IITMHEX2"
-        or list(map(float, header[1:4])) != [args.ka, args.index, args.aspect]
+        header[0] != (b"IITMFAC2" if getattr(args, "layer_rule", "radial") == "face-normal" else b"IITMHEX2")
+        or [float(header[1]), passive_index(header[2].decode()), float(header[3])] != [args.ka, args.index, args.aspect]
         or list(map(int, header[4:9])) != [L, nr, nt, s, p]
         or not 0 <= done <= nr
         or size != offset + 16 * int(header[-1]) ** 2
@@ -121,6 +122,7 @@ def execute(folder, case, key, stop, backend, threads, args, fitted=True, cuda_t
         OMP_NUM_THREADS=str(threads),
         OMP_WAIT_POLICY="PASSIVE",
     )
+    environment["IITM_LAYER_RULE"] = getattr(args, "layer_rule", "radial")
     environment["IITM_CHECKPOINT_EVERY"] = str(getattr(args, "checkpoint_every", 8))
     if getattr(args, "fast_layers", False):
         environment["IITM_FAST_LAYERS"] = "1"
@@ -193,6 +195,7 @@ def run_case(case, args, root, qualified, average_pool=None, previous_average=No
         if (
             min(f.stat().st_mtime_ns for f in (summary, csv, full)) >= newest_input
             and meta.get("wavelength_um") == args.wavelength
+            and meta.get("layer_rule", "radial") == getattr(args, "layer_rule", "radial")
             and meta.get("case") == list(case)
         ):
             data = np.loadtxt(csv, delimiter=",", skiprows=1)
@@ -424,9 +427,11 @@ def finish_average(folder, case, args, threads):
         dict(
             case=case,
             csca_um2=csca,
+            index=args.index,
             wavelength_um=args.wavelength,
             average_s=time.monotonic() - start,
             fast_layers=args.fast_layers,
+            layer_rule=getattr(args, "layer_rule", "radial"),
             average_threads=threads,
             random_orientation="analytic SO(3)",
             **diagnostics,
@@ -479,11 +484,17 @@ def automatic_case(args, root, options):
             reason = "average_memory_limit"
             break
         workers = args.cpu_workers or cpu_workers(args.device, args.ka, l, nt)
-        if ram and args.device != "cuda":
-            if worker_ram(l, nt) > ram:
+        if ram and (args.device != "cuda" or args.layer_rule == "face-normal"):
+            per_worker = worker_ram(l, nt, args.layer_rule)
+            if per_worker > ram:
                 reason = "worker_memory_limit"
                 break
-            workers = min(workers, max(1, ram // worker_ram(l, nt)))
+            workers = min(workers, max(1, ram // per_worker))
+            if args.layer_rule == "face-normal" and args.device == "hybrid":
+                if ram < 2 * per_worker:
+                    reason = "worker_memory_limit"
+                    break
+                workers = min(workers, ram // per_worker - 1)
         job = copy.copy(args)
         job.cpu_workers = int(workers)
         modes = max(mode_counts(l))
@@ -512,15 +523,16 @@ def automatic_case(args, root, options):
     return 0 if passed else 2
 
 
-def main(argv=None, auto_default=False):
+def main(argv=None, auto_default=False, prepared_geometry=None):
     p = argparse.ArgumentParser(description=__doc__, epilog="Size sweep: ./iitm series --help")
     p.add_argument("out", nargs="?", type=Path, help="output directory (alternative to -o)")
     p.add_argument("-o", "--output", type=Path, help="output and restart directory")
     size = p.add_mutually_exclusive_group()
     size.add_argument("-k", "--ka", type=float, help="equivalent-volume size parameter")
     size.add_argument("-r", "--radius", type=float, help="equivalent-volume radius in micrometres")
-    p.add_argument("-n", "--index", type=float, default=1.3116, help="real refractive index")
-    p.add_argument("-a", "--aspect", type=float, default=1.6495721976846451, help="height / flat-to-flat diameter")
+    p.add_argument("-n", "--index", type=passive_index, default=1.3116, help="passive refractive index, e.g. 1.3116 or 1.3116+10i")
+    from mesh_run import prepare, shape_flags, solve_mesh
+    shape_flags(p, 1.6495721976846451)
     p.add_argument("-w", "--wavelength", type=float, default=0.532, help="vacuum wavelength in micrometres")
     p.add_argument("--auto", action="store_true", help="select and refine grids to measured convergence")
     p.add_argument("--plan", action="store_true", help="print adaptive candidate grids without running the solver")
@@ -558,6 +570,7 @@ def main(argv=None, auto_default=False):
     p.add_argument("--chunk", type=int, help="maximum layers per worker packet")
     p.add_argument("--matrix-only", action="store_true", help="save the T matrix and skip orientation averaging")
     p.add_argument("--checkpoint-every", type=int, default=8, help="checkpoint interval in layers within each packet")
+    layer_flags(p)
     args = p.parse_args(argv)
     if args.output and args.out:
         p.error("specify the output only once")
@@ -569,9 +582,15 @@ def main(argv=None, auto_default=False):
     if wants_policy and (args.case or args.refine_if_needed or args.matrix_only):
         p.error("automatic convergence requires analytic averaging and automatically selected grids")
     auto = wants_policy or (auto_default and not (args.case or args.refine_if_needed or args.matrix_only))
+    geometry = prepared_geometry if prepared_geometry is not None else prepare(args, p)
+    check_layer_rule(p, args, geometry)
+    if geometry and geometry[2]["backend"] == "analytic_hex":
+        args.aspect = geometry[2]["hex_aspect"]
+    if geometry and args.ka is None and args.radius is None:
+        args.radius = geometry[2]["equivalent_radius_obj"]
     if auto_default and args.ka is None and args.radius is None:
         p.error("supply -k KA or -r RADIUS")
-    if not all(math.isfinite(x) and x > 0 for x in (args.wavelength, args.aspect, args.index, args.average_gib)):
+    if not all(math.isfinite(x) and x > 0 for x in (args.wavelength, args.aspect, args.average_gib)):
         p.error("wavelength, aspect, refractive index and average memory budget must be positive and finite")
     if args.radius is not None:
         args.ka = 2*math.pi*args.radius/args.wavelength
@@ -584,13 +603,35 @@ def main(argv=None, auto_default=False):
     options = accuracy_options(p, args)
     if auto and args.index == 1:
         p.error("index 1 gives zero scattering; relative Mueller and LDR errors are undefined")
+    if is_absorbing(args.index):
+        if args.fast_layers:
+            p.error("absorbing media require complex FP64 layers; omit --fast-layers")
+        args.fp64 = True
+    if geometry and geometry[2]["backend"] == "mesh":
+        if args.cpu_workers not in (None,1):
+            p.error("the OBJ worker processes one sector at a time; set -j for its CPU threads")
+        if args.refine_if_needed and len(args.case or []) < 2:
+            p.error("--refine-if-needed requires at least two explicit OBJ grids")
+        if args.chunk < 1:
+            p.error("--chunk must be positive")
+        args.checkpoint_every=min(args.chunk,args.checkpoint_every)
+        if args.matrix_only and not args.case:
+            p.error("specify --case L NR NTHETA for an OBJ matrix without averaging")
+        if args.fast_layers:
+            p.error("general OBJ sectors use FP64 layers")
+        if args.device in (None,"auto"):
+            args.device = "cuda" if args.ka >= 3 and (bin_dir/"iitm_mesh_cuda").exists() and shutil.which("nvidia-smi") else "cpu"
+        if any(n is not None and n < 1 for n in (args.checkpoint_every,args.threads,args.total_threads)):
+            p.error("threads and checkpoint interval must be positive")
+        return solve_mesh(args, options, geometry, args.out.resolve() if args.out else None, args.plan)
     if args.device in (None, "auto"):
         args.device = "cpu" if auto and args.ka < 3 else "hybrid"
     if args.fast_layers and args.fp64:
         p.error("choose either --fp64 or --fast-layers")
     if args.plan:
-        print(json.dumps(dict(ka=args.ka, device=args.device, accuracy=options,
-                              candidate_grids=list(adaptive_grids(args.ka, options))), indent=2))
+        print(json.dumps(dict(ka=args.ka, index=args.index, device=args.device, accuracy=options,
+                              layer_rule=args.layer_rule, layer_precision="complex FP64" if args.fp64 else "fast layers",
+                              candidate_grids=list(adaptive_grids(args.ka, options)), **({"shape":geometry[2]} if geometry else {})), indent=2))
         return 0
     if auto and args.threads is None and args.total_threads is None:
         args.total_threads = min(16, len(os.sched_getaffinity(0)))
@@ -637,11 +678,17 @@ def main(argv=None, auto_default=False):
         identity_path = root / "input.json"
         identity = dict(ka=args.ka, index=args.index, aspect=args.aspect, wavelength=args.wavelength,
                         fast_layers=args.fast_layers)
+        if args.layer_rule != "radial":
+            identity["layer_rule"] = args.layer_rule
+        if geometry:
+            identity["shape"] = geometry[2]
+            if not identity_path.exists() and any(root.glob("L*-r*-t*/*.bin")):
+                p.error("select an output directory with matching OBJ identity")
         if identity_path.exists() and json.loads(identity_path.read_text()) != identity:
             p.error("this output directory has different input or precision; select another directory")
         if args.fp64 and not identity_path.exists() and any(root.glob("L*-r*-t*/*.bin")):
             p.error("existing blocks have unrecorded precision; use a fresh directory for --fp64")
-        if auto or args.fp64 or identity_path.exists():
+        if geometry or auto or args.fp64 or identity_path.exists():
             write(identity_path, identity)
         if auto:
             return automatic_case(args, root, options)

@@ -1,6 +1,8 @@
 """Stream the parity blocks into the MSTM angular contraction; reconstruct the vertical mirror."""
 
+from material import is_absorbing
 import argparse
+import json
 import tempfile
 import subprocess
 import os
@@ -9,6 +11,10 @@ import numpy as np
 
 
 def blocks(folder):
+    if (folder / "mesh.json").exists():
+        from mesh_run import mesh_blocks
+        yield from mesh_blocks(folder, json.loads((folder/"mesh.json").read_text()))
+        return
     seen = None
     for s in range(4):
         for p in range(2):
@@ -20,7 +26,7 @@ def blocks(folder):
             magic, ka, index, aspect, L, nr, nt, sector, parity, n = h
             L, nr, n = map(int, (L, nr, n))
             if (
-                magic not in ("IITMHEX1", "IITMHEX2")
+                magic not in ("IITMHEX1", "IITMHEX2", "IITMFAC1", "IITMFAC2")
                 or (int(sector), int(parity), done) != (s, p, nr)
                 or (seen and seen != h[:7])
             ):
@@ -62,7 +68,17 @@ def supports_native_blocks(binary):
 def average(folder, wavelength, binary, threads, angles, diagnostics=None):
     with tempfile.TemporaryDirectory(dir=folder, prefix="mstm-") as name:
         tmp = Path(name)
-        native = supports_native_blocks(binary)
+        info = json.loads((folder/"mesh.json").read_text()) if (folder/"mesh.json").exists() else None
+        cyclic = info["shape"]["cyclic"] if info else 6
+        native = info is None and supports_native_blocks(binary)
+        absorbing = False
+        if diagnostics is not None:
+            if info:
+                index = info["index"]
+            else:
+                with (folder/"s0p0.bin").open("rb") as stream:
+                    index = stream.readline().split()[2].decode()
+            absorbing = is_absorbing(index)
         packed = None
         power = 0.0
         extinction_sum = 0.0
@@ -75,11 +91,11 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
             if packed is None and not native:
                 q = 2 * L * (L + 2)
                 az = np.array(
-                    [m % 6 for l in range(1, L + 1) for m in range(-l, l + 1)]
+                    [m % cyclic for l in range(1, L + 1) for m in range(-l, l + 1)]
                 )
                 local = np.empty(len(az), int)
                 width = max(np.bincount(az))
-                for sector in range(6):
+                for sector in range(cyclic):
                     local[az == sector] = np.arange(np.count_nonzero(az == sector))
                 packed = np.memmap(
                     tmp / "t.bin",
@@ -93,7 +109,7 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
             if not native:
                 l, m, p = ms.T
                 ids = 2 * (l * (l + 1) + m - 1) + (1 - p)
-                sign = np.where(mirrored & (p == 1), -1, 1)
+                sign = np.where(mirrored & ((p+m) % 2 == 1), -1, 1)
             for i in range(0, len(ms), 32):
                 sl = slice(i, i + 32)
                 vals = np.array(v[:, sl])
@@ -103,7 +119,8 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
                 column_power += np.einsum("ij,ij->j", vals.imag, vals.imag)
                 power += multiplicity * column_power.sum()
                 if diagnostics is not None:
-                    defect = np.abs(column_power + v.diagonal()[sl].real) / (1 + column_power)
+                    excess = column_power + v.diagonal()[sl].real
+                    defect = (np.maximum(excess, 0.) if absorbing else np.abs(excess)) / (1 + column_power)
                     max_column_defect = max(max_column_defect, float(defect.max()))
                 if not native:
                     packed[np.ix_(2 * local[ids // 2] + ids % 2, ids[sl])] = (
@@ -122,7 +139,7 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
                 folder if native else tmp / "t.bin",
                 tmp / "theta.bin",
                 tmp / "mueller.bin",
-                "6",
+                str(cyclic),
                 "iitm-blocks" if native else "compact",
             ],
             env=env,
@@ -145,21 +162,26 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
                 mean[:, 3, 3],
             ]
         )
-        output = folder / "mueller.csv.tmp"
-        np.savetxt(
-            output,
-            vals,
-            delimiter=",",
-            header="theta_deg,M11,M12,M22,M33,M34,M44",
-            comments="",
-        )
-        output.replace(folder / "mueller.csv")
         # Mirror symmetry and reciprocity of the randomly oriented isotropic prism.
         full = np.zeros_like(mean)
         for a, b in [(0, 0), (1, 0), (1, 1), (2, 2), (2, 3), (3, 3)]:
             full[:, a, b] = mean[:, a, b]
         full[:, 0, 1] = full[:, 1, 0]
         full[:, 3, 2] = -full[:, 2, 3]
+        header = "theta_deg,M11,M12,M22,M33,M34,M44"
+        if info:
+            full = mean
+            vals = np.column_stack((angles, mean.reshape(-1,16)))
+            header = "theta_deg," + ",".join(f"M{i}{j}" for i in range(1,5) for j in range(1,5))
+        output = folder / "mueller.csv.tmp"
+        np.savetxt(
+            output,
+            vals,
+            delimiter=",",
+            header=header,
+            comments="",
+        )
+        output.replace(folder / "mueller.csv")
         with (folder / "mueller.npz.tmp").open("wb") as stream:
             np.savez_compressed(
                 stream,
@@ -170,11 +192,13 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
         (folder / "mueller.npz.tmp").replace(folder / "mueller.npz")
         unit = wavelength**2 / (2 * np.pi)
         if diagnostics is not None:
-            diagnostics.update(
-                extinction_um2=extinction_sum * unit,
-                energy_balance_relative=abs(power - extinction_sum) / power if power else 0.0,
-                max_column_energy_defect=max_column_defect,
-            )
+            diagnostics["extinction_um2"] = extinction_sum * unit
+            diagnostics["absorption_um2"] = (extinction_sum - power) * unit
+            if absorbing:
+                diagnostics["max_column_passivity_violation"] = max_column_defect
+            else:
+                diagnostics["energy_balance_relative"] = abs(power-extinction_sum)/power if power else 0.
+                diagnostics["max_column_energy_defect"] = max_column_defect
         return power * unit
 
 
