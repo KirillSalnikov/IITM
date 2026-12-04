@@ -22,7 +22,7 @@ MSTM = third_party/mstm
 HEADERS = src/special.hpp src/standing.hpp src/dense.hpp
 CORE = src/hex.cpp src/dense.cpp
 
-.PHONY: all check
+.PHONY: all check check-cuda
 all: $(BUILD)/compact_so3 $(BUILD)/iitm_hex_cpu $(if $(filter 1,$(CUDA)),$(BUILD)/iitm_hex_cuda)
 
 $(BUILD):
@@ -41,4 +41,7 @@ $(BUILD)/dense_cuda.o: src/dense_cuda.cu src/fast_cuda.hpp src/dense.hpp | $(BUI
 	$(NVCC) -O3 -Xcompiler=-fopenmp -std=c++17 -arch=$(ARCH) -c $< -o $@
 
 check: $(BUILD)/iitm_hex_cpu $(BUILD)/compact_so3
-	OPENBLAS_NUM_THREADS=1 python3 tests/check.py
+	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check.py
+
+check-cuda: $(BUILD)/iitm_hex_cuda
+	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check.py --cuda

@@ -54,9 +54,15 @@ def blocks(folder):
                 yield L, mirrored, v, True
 
 
+def supports_native_blocks(binary):
+    result = subprocess.run([binary, "--workspace"], capture_output=True, text=True)
+    return result.returncode == 0 and "iitm_blocks 1" in result.stdout.splitlines()
+
+
 def average(folder, wavelength, binary, threads, angles, diagnostics=None):
     with tempfile.TemporaryDirectory(dir=folder, prefix="mstm-") as name:
         tmp = Path(name)
+        native = supports_native_blocks(binary)
         packed = None
         power = 0.0
         extinction_sum = 0.0
@@ -64,7 +70,9 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
         for L, ms, v, mirrored in blocks(folder):
             if L > 256:
                 raise ValueError("analytic averaging supports orders up to 256; use orientations.py for this grid")
-            if packed is None:
+            if mirrored and native:
+                continue
+            if packed is None and not native:
                 q = 2 * L * (L + 2)
                 az = np.array(
                     [m % 6 for l in range(1, L + 1) for m in range(-l, l + 1)]
@@ -80,26 +88,30 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
                     shape=(2 * width, q),
                     order="F",
                 )
-            extinction_sum -= v.diagonal().real.sum()
-            l, m, p = ms.T
-            ids = 2 * (l * (l + 1) + m - 1) + (1 - p)
-            sign = np.where(mirrored & (p == 1), -1, 1)
-            for i in range(0, len(ids), 32):
+            multiplicity = 2 if native and ms[0, 1] % 6 in (1, 2) else 1
+            extinction_sum -= multiplicity * v.diagonal().real.sum()
+            if not native:
+                l, m, p = ms.T
+                ids = 2 * (l * (l + 1) + m - 1) + (1 - p)
+                sign = np.where(mirrored & (p == 1), -1, 1)
+            for i in range(0, len(ms), 32):
                 sl = slice(i, i + 32)
                 vals = np.array(v[:, sl])
                 # Sum this small tile locally; a multi-threaded BLAS dot here
                 # can oversubscribe both scheduled CPU workers.
                 column_power = np.einsum("ij,ij->j", vals.real, vals.real)
                 column_power += np.einsum("ij,ij->j", vals.imag, vals.imag)
-                power += column_power.sum()
+                power += multiplicity * column_power.sum()
                 if diagnostics is not None:
                     defect = np.abs(column_power + v.diagonal()[sl].real) / (1 + column_power)
                     max_column_defect = max(max_column_defect, float(defect.max()))
-                packed[np.ix_(2 * local[ids // 2] + ids % 2, ids[sl])] = (
-                    vals * sign[:, None] * sign[sl]
-                )
-        packed.flush()
-        del packed
+                if not native:
+                    packed[np.ix_(2 * local[ids // 2] + ids % 2, ids[sl])] = (
+                        vals * sign[:, None] * sign[sl]
+                    )
+        if packed is not None:
+            packed.flush()
+            del packed
         np.deg2rad(angles).tofile(tmp / "theta.bin")
         env = dict(os.environ, OMP_NUM_THREADS=str(threads), OPENBLAS_NUM_THREADS="1", GOTO_NUM_THREADS="1")
         subprocess.run(
@@ -107,11 +119,11 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
                 binary,
                 str(L),
                 str(len(angles)),
-                tmp / "t.bin",
+                folder if native else tmp / "t.bin",
                 tmp / "theta.bin",
                 tmp / "mueller.bin",
                 "6",
-                "compact",
+                "iitm-blocks" if native else "compact",
             ],
             env=env,
             check=True,

@@ -397,7 +397,7 @@ def difference(test, reference):
     return dict(
         max_diff_over_reference_M11=err[pk, np.arange(6)].tolist(),
         angles_deg=reference[pk, 0].tolist(),
-        relative_LDR_180=abs(ldr(test) / ldr(reference) - 1),
+        relative_LDR_180=float(abs(ldr(test) / ldr(reference) - 1)),
     )
 
 

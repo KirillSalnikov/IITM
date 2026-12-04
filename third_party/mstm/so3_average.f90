@@ -11,11 +11,22 @@ integer,parameter::batch=32
 #else
 integer,parameter::batch=12
 #endif
+abstract interface
+ subroutine degree_reader(path,order,vmax,offset,phase,coeff)
+  character(*),intent(in)::path
+  integer,intent(in)::order,vmax
+  integer(8),intent(in)::offset(-order:,-vmax:,:)
+  complex(8),intent(in)::phase(:)
+  complex(8),intent(out)::coeff(:,:,:)
+ end subroutine
+end interface
 contains
-subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows)
+subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_path)
          integer,intent(in)::nodr,cyclic_order
          logical,optional,intent(in)::compact_rows
-         complex(BEM_SO3_STORAGE_KIND),intent(inout)::tc(:,:,:,:)
+         procedure(degree_reader),optional::read_degree
+         character(*),optional,intent(in)::input_path
+         complex(BEM_SO3_STORAGE_KIND),optional,intent(inout)::tc(:,:,:,:)
          integer::row_index(nodr*(nodr+2)),counts(0:cyclic_order-1),sector
          real(8),intent(out)::sm(4,4,0:2*nodr)
          complex(8),parameter::ci=(0d0,1d0)
@@ -37,6 +48,7 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows)
          nodrw=2*nodr
          nblk=nodr*(nodr+2)
          row_index=[(i,i=1,nblk)]
+         if(present(tc).eqv.present(read_degree))error stop "choose one T matrix input"
          if(present(compact_rows))then
            if(compact_rows)then
              counts=0
@@ -55,6 +67,7 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows)
             phase(l)=ci**l*fnr(2*l+1)
             pp(l)=-0.5d0*ci**(l+1)*fnr(2*l+1)
          enddo
+         if(present(tc))then
 !        Convert the incident polarization basis with contiguous row accesses.
 !$omp parallel do schedule(dynamic) private(m,kl,mn,p,a,b)
          do l=1,nodr
@@ -71,6 +84,7 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows)
             enddo
          enddo
 !$omp end parallel do
+         endif
 
 #ifdef IITM_BLAS_SO3
 !        Place all incident degrees for an (n,t,v) triple next to each other.
@@ -89,6 +103,10 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows)
           enddo
          enddo
          allocate(packed_degree(2,2,count_l))
+         if(present(read_degree))then
+            if(.not.present(input_path))error stop 'missing degree input path'
+            call read_degree(input_path,nodr,vmax,degree_offset,pp,packed_degree)
+         else
 !$omp parallel do schedule(dynamic) private(vq,v,t,tn,l,kl)
          do n=1,nodr
           do vq=-vmax,vmax
@@ -103,6 +121,7 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows)
           enddo
          enddo
 !$omp end parallel do
+         endif
 #endif
          allocate(dm(nodr,nodr,2,2,3,-nodr-1:nodr+1))
          allocate(panel(nodr,2,2,-nodr-1:nodr+1,batch),am(2,2,nodr,batch))

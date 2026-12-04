@@ -66,6 +66,7 @@ inline Angular angular(const std::vector<Mode> &modes, const Grid &theta) {
     std::vector<std::vector<int>> by_m(2 * L + 1);
     for (int j = 0; j < int(modes.size()); j++)
         by_m[modes[j].m + L].push_back(j);
+#ifdef WITH_CUDA
 #pragma omp parallel for schedule(dynamic, 1)
     for (int m = -L; m <= L; m++) {
         const auto &ids = by_m[L + m];
@@ -108,6 +109,62 @@ inline Angular angular(const std::vector<Mode> &modes, const Grid &theta) {
             }
         }
     }
+#else
+    std::vector<double> sine(a.half), diagonal_factor(L + 1);
+    std::vector<int> poles;
+    for (int t = 0; t < a.half; ++t) {
+        const double x = theta.x[t];
+        sine[t] = std::sqrt((1 - x) * (1 + x));
+        if (sine[t] == 0.) {
+            poles.push_back(t);
+            sine[t] = 1.; // The analytic pole limits are written below.
+        }
+    }
+    for (int h = 1; h <= L; ++h)
+        diagonal_factor[h] = std::sqrt((2. * h - 1) / (2 * h));
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int m = -L; m <= L; ++m) {
+        const auto &ids = by_m[L + m];
+        if (ids.empty())
+            continue;
+        const int k = std::abs(m);
+        std::vector<double> prev(a.half, 0.), current(a.half, (m < 0 && k % 2) ? -1. : 1.);
+        for (int h = 1; h <= k; ++h) {
+#pragma omp simd
+            for (int t = 0; t < a.half; ++t)
+                current[t] *= sine[t] * diagonal_factor[h];
+        }
+        // Each SIMD lane is one quadrature angle of the same degree recurrence.
+        for (int l = k; l <= L; ++l) {
+            const double sm = std::sqrt(double(l * l - k * k));
+            const double den = std::sqrt(double((l + 1) * (l + 1) - k * k));
+            if (l > 0) {
+                const size_t row = size_t(ids[l - std::max(k, 1)]) * a.half;
+#pragma omp simd
+                for (int t = 0; t < a.half; ++t) {
+                    const double v = current[t], x = theta.x[t];
+                    a.d[row+t] = v;
+                    a.pi[row+t] = m * v / sine[t];
+                    a.tau[row+t] = (l * x * v - sm * prev[t]) / sine[t];
+                    prev[t] = ((2*l+1) * x * v - sm * prev[t]) / den;
+                }
+                for (int t : poles) {
+                    const double x = theta.x[t];
+                    const double parity = x < 0 && l % 2 ? -1. : 1.;
+                    const double ratio = k == 1 ? .5 * std::sqrt(double(l*(l+1))) *
+                                                   (m < 0 ? -1. : 1.) * parity * x : 0.;
+                    a.d[row+t] = k ? 0. : parity;
+                    a.pi[row+t] = m * ratio;
+                    a.tau[row+t] = x * ratio;
+                }
+            } else {
+                // P_0^0 = 1, P_1^0 = cos(theta).
+                std::copy_n(theta.x.data(), a.half, prev.data());
+            }
+            prev.swap(current);
+        }
+    }
+#endif
     return a;
 }
 struct Wave {

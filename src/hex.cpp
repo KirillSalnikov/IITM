@@ -18,6 +18,20 @@ using Clock = std::chrono::steady_clock;
 struct Geometry {
     double side, apothem, halfheight, index;
 };
+// A panel always starts from the same Gauss rule on [0,1] for its node count.
+const Grid &unit_panel(int nodes) {
+    struct Entry {
+        int count = 0;
+        Grid rule;
+    };
+    static thread_local std::array<Entry,64> rules;
+    auto &entry = rules[nodes % rules.size()];
+    if (entry.count != nodes) {
+        entry.rule = gauss(nodes, 0, 1);
+        entry.count = nodes;
+    }
+    return entry.rule;
+}
 // Composite quadrature. Put interfaces on panel boundaries and smooth the polar
 // endpoints where the arc on a sphere first meets a vertex or face of the solid.
 Grid panels(int count, std::vector<double> cuts, bool smooth) {
@@ -32,7 +46,7 @@ Grid panels(int count, std::vector<double> cuts, bool smooth) {
         int cumulative = std::lround(remaining * (cuts[j + 1] - cuts.front()) / (cuts.back() - cuts.front()));
         int nodes = 2 + cumulative - assigned;
         assigned = cumulative;
-        auto local = gauss(nodes, 0, 1);
+        const auto &local = unit_panel(nodes);
         double width = cuts[j + 1] - cuts[j];
         for (int t = 0; t < nodes; t++) {
             double u = local.x[t], jac = width;
@@ -55,7 +69,23 @@ Grid polar_grid(const Geometry &g, double r, int nt) {
         if (d < r)
             cuts.push_back(-std::sqrt(std::max(0., 1 - d * d / (r * r))));
     auto half = panels(nt / 2, cuts, true);
-    for (int j = nt / 2 - 1; j >= 0; j--) {
+    // Keep the original panel abscissae and weights. Outside the prism all
+    // material Fourier coefficients vanish, for every pair of modes.
+    size_t kept = 0;
+    for (size_t j = 0; j < half.x.size(); ++j) {
+        const double x = half.x[j];
+        if (std::abs(r * x) <= g.halfheight && r * std::sqrt(1 - x * x) < g.side) {
+            half.x[kept] = x;
+            half.w[kept] = half.w[j];
+            ++kept;
+        }
+    }
+    // A shell with no material can still use the ordinary zero-weight update.
+    if (!kept)
+        kept = 1;
+    half.x.resize(kept);
+    half.w.resize(kept);
+    for (int j = int(kept) - 1; j >= 0; j--) {
         half.x.push_back(-half.x[j]);
         half.w.push_back(half.w[j]);
     }
@@ -69,8 +99,11 @@ std::vector<double> fourier(const Geometry &g, double r, const Grid &grid, int L
         double z = r * grid.x[t], rho = r * std::sqrt(1 - grid.x[t] * grid.x[t]), arc = 0;
         if (std::abs(z) <= g.halfheight && rho < g.side)
             arc = rho <= g.apothem ? M_PI / 6 : M_PI / 6 - std::acos(g.apothem / rho);
-        for (int q = 0; q <= 2 * L; q += 6)
-            f[size_t(q / 6) * half + t] = grid.w[t] * (q ? 2 * std::sin(q * arc) / q : 2 * arc);
+        f[t] = grid.w[t] * 2 * arc;
+        // A complete circle has only the azimuthally constant harmonic.
+        if (arc > 0 && rho > g.apothem)
+            for (int q = 6; q <= 2 * L; q += 6)
+                f[size_t(q / 6) * half + t] = grid.w[t] * 2 * std::sin(q * arc) / q;
     }
     return f;
 }
@@ -127,6 +160,18 @@ void expand(Matrix &full, const Matrix &part, const Basis &b) {
                 full(rr, cc) += column_phase(b, i) * column_phase(b, j) * v;
         }
 }
+std::pair<int, int> harmonic_support(const std::vector<double> &f, int nt) {
+    int begin_harmonic = 0, end_harmonic = nt;
+    if (f.size() > size_t(nt)) {
+        // On the partial arcs the sixth harmonic is positive. Its support
+        // contains every higher harmonic of a regular hexagon.
+        while (begin_harmonic < nt && f[nt + begin_harmonic] == 0.)
+            ++begin_harmonic;
+        while (end_harmonic > begin_harmonic && f[nt + end_harmonic - 1] == 0.)
+            --end_harmonic;
+    }
+    return {begin_harmonic, end_harmonic};
+}
 // Assemble the material entries for a range of outgoing modes. A material
 // entry is diagonal in the local tangential/radial components, also after
 // projecting onto either vertical-mirror eigenbasis.
@@ -136,9 +181,13 @@ void material_rows(const Basis &bset, const Angular &a, const std::vector<double
                    int last, Consume consume, bool symmetric = false) {
     const auto &ms = bset.ms;
     const int n = ms.size(), nt = a.half;
+    const auto [begin_harmonic, end_harmonic] = harmonic_support(f, nt);
     const Z I(0, 1);
 #pragma omp parallel for schedule(static)
-    for (int j = 0; j < n; j++)
+    for (int slot = 0; slot < n; slot++) {
+        // Pair short and long columns so static OpenMP chunks of the upper
+        // triangle contain approximately the same number of matrix entries.
+        const int j = !symmetric ? slot : (slot % 2 ? n - 1 - slot / 2 : slot / 2);
         for (int i = first; i < (symmetric ? std::min(last, j + 1) : last); i++) {
             const auto row = ms[i], col = ms[j];
             const double *fw = f.data() + size_t(std::abs(row.m - col.m) / 6) * nt;
@@ -151,16 +200,18 @@ void material_rows(const Basis &bset, const Angular &a, const std::vector<double
                     fw = f.data() + size_t((row.m + col.m) / 6) * nt;
                     pj = bset.mirror[j] * nt;
                 }
+                const int start = fw == f.data() ? 0 : begin_harmonic;
+                const int end = fw == f.data() ? nt : end_harmonic;
                 double dd = 0, rr = 0, cc = 0;
                 if (row.pol == col.pol) {
 #pragma omp simd reduction(+ : dd, rr)
-                    for (int t = 0; t < nt; t++) {
+                    for (int t = start; t < end; t++) {
                         dd += fw[t] * (a.pi[pi + t] * a.pi[pj + t] + a.tau[pi + t] * a.tau[pj + t]);
                         rr += fw[t] * a.d[pi + t] * a.d[pj + t];
                     }
                 } else {
 #pragma omp simd reduction(+ : cc)
-                    for (int t = 0; t < nt; t++)
+                    for (int t = start; t < end; t++)
                         cc += fw[t] * (a.pi[pi + t] * a.tau[pj + t] + a.tau[pi + t] * a.pi[pj + t]);
                 }
                 double sign = term ? column_phase(bset, j) : 1.;
@@ -177,6 +228,7 @@ void material_rows(const Basis &bset, const Angular &a, const std::vector<double
                           (g.index * g.index);
             consume(i, j, u[0][0], u[1][1]);
         }
+    }
 }
 
 #include "standing.hpp"
@@ -247,8 +299,8 @@ void action_layer(Matrix &T, const Basis &bset, const Geometry &g, const Angular
     product(T, outgoing, next, 1., 1.);
     T.a.swap(next.a);
 }
-void layer(Matrix &T, const Basis &bset, const Geometry &g, const Grid &theta, const Angular &a, int L,
-           double r, double dr, bool gpu) {
+bool layer(Matrix &T, const Basis &bset, const Geometry &g, const Grid &theta, const Angular &a, int L,
+           double r, double dr, bool gpu, bool resident, bool first_layer, bool checkpoint, bool reuse_angles) {
     const auto &ms = bset.ms;
     const Z I(0, 1);
     const int n = T.n, k = ms.back().offset + ms.back().components();
@@ -285,14 +337,15 @@ void layer(Matrix &T, const Basis &bset, const Geometry &g, const Grid &theta, c
                 }
             }
         }
-        cuda_shell_action(T, modes, k, bset.eigen, a.pi, a.tau, a.d, f, a.half,
-                          dr * r * r * (g.index * g.index - 1) * 6 / M_PI, 1. / (g.index * g.index));
-        return;
+        const auto [begin, end] = harmonic_support(f, a.half);
+        return cuda_shell_action(T, modes, k, bset.eigen, a.pi, a.tau, a.d, f, a.half, begin, end,
+                          dr * r * r * (g.index * g.index - 1) * 6 / M_PI, 1. / (g.index * g.index),
+                          resident, first_layer, checkpoint, reuse_angles);
     }
 #endif
     if (!gpu && !std::getenv("IITM_FULL_Q")) {
         action_layer(T, bset, g, a, f, norm, waves, r, dr);
-        return;
+        return true;
     }
     Matrix q(k);
     {
@@ -332,7 +385,7 @@ void layer(Matrix &T, const Basis &bset, const Geometry &g, const Grid &theta, c
 #ifdef WITH_CUDA
     if (gpu) {
         cuda_update(T, hh, jh, hj, jj);
-        return;
+        return true;
     }
 #endif
     Matrix den(n);
@@ -344,6 +397,7 @@ void layer(Matrix &T, const Basis &bset, const Geometry &g, const Grid &theta, c
     product(jh, T, den, 1., 0.);
     product(den, hj, jj, 1., 1.);
     T.a.swap(jj.a);
+    return true;
 }
 struct FileLock {
     int fd;
@@ -396,7 +450,12 @@ int main(int argc, char **argv) try {
         radii = gauss(nr, rmin, std::hypot(g.side, g.halfheight));
         theta = gauss(nt, -1, 1);
     }
-    Angular tab = fitted ? Angular{} : angular(ms, theta);
+    bool device_angles = false;
+#ifdef WITH_CUDA
+    device_angles = backend == "cuda" && std::getenv("IITM_FAST_LAYERS") &&
+                    !std::getenv("IITM_CUDA_REFERENCE") && !std::getenv("IITM_HOST_ANGLES");
+#endif
+    Angular tab = fitted || device_angles ? Angular{} : angular(ms, theta);
     Matrix T(n);
     int done = 0;
     fs::path file = dir / (id + ".bin"), temp = dir / (id + ".tmp");
@@ -429,21 +488,38 @@ int main(int argc, char **argv) try {
     const int checkpoint_every = period ? std::stoi(period) : 8;
     if (checkpoint_every < 1)
         throw std::invalid_argument("checkpoint interval must be positive");
+    // A second FP64 matrix is required for interleaved mirror blocks. Bound
+    // this extra allocation; larger mirror pairs use the host-backed path.
+    const bool resident = !std::getenv("IITM_CUDA_HOST_MATRIX") &&
+                          (!split || std::max(plus.n, minus.n) <= 4096);
     for (int rad = done; rad < std::min(nr, stop); rad++) {
         auto tic = Clock::now();
-        if (fitted) {
+        if (fitted)
             theta = polar_grid(g, radii.x[rad], nt);
+#ifdef WITH_CUDA
+        if (device_angles) {
+            tab.half = int(theta.x.size()) / 2;
+            if (fitted || rad == done)
+                cuda_prepare_angular(theta.x, L, sector, n, rad == done);
+        } else
+#endif
+        if (fitted)
             tab = angular(ms, theta);
-        }
+        const bool checkpoint = (rad + 1) % checkpoint_every == 0 || rad + 1 == std::min(nr, stop);
         auto advance = [&](Matrix &part, const Basis &b, StandingBlock &chart) {
             if (standing && part.n) {
                 chart.advance(part, b, g, theta, tab, L, radii.x[rad], radii.w[rad]);
-                if ((rad + 1) % checkpoint_every == 0 || rad + 1 == std::min(nr, stop))
+                if (checkpoint)
                     chart.finish(part, b);
                 else
                     return;
-            } else if (part.n)
-                layer(part, b, g, theta, tab, L, radii.x[rad], radii.w[rad], backend == "cuda");
+            } else if (part.n) {
+                const bool on_host = layer(part, b, g, theta, tab, L, radii.x[rad], radii.w[rad],
+                                           backend == "cuda", resident, rad == done, checkpoint,
+                                           split && b.eigen < 0 && plus.n > 0);
+                if (!on_host)
+                    return;
+            }
             for (Z v : part.a)
                 if (!std::isfinite(v.real()) || !std::isfinite(v.imag()))
                     throw std::runtime_error("nonfinite layer");
@@ -453,7 +529,7 @@ int main(int argc, char **argv) try {
             advance(minus, second, second_chart);
         } else
             advance(T, first, first_chart);
-        if ((rad + 1) % checkpoint_every == 0 || rad + 1 == std::min(nr, stop)) {
+        if (checkpoint) {
             if (split) {
                 T = Matrix(n);
                 expand(T, plus, first);

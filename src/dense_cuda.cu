@@ -141,7 +141,7 @@ __device__ void store_pair(int i, int j, const ShellMode &a, const ShellMode &b,
     }
 }
 __global__ void assemble(const ShellMode *modes, int n, int k, int eigen, const double *pi, const double *tau,
-                         const double *ang, const double *f, int nt, double material, double inv_eps, F *den,
+                         const double *ang, const double *f, int nt, int begin, int end, double material, double inv_eps, F *den,
                          F *rhs, F *vh) {
     // For real material the tangential coupling is Hermitian and the
     // radial coupling is real symmetric, also in the mirror eigenbasis.
@@ -158,7 +158,10 @@ __global__ void assemble(const ShellMode *modes, int n, int k, int eigen, const 
         const double *weight = f + (abs(u ? a.m + b.m : a.m - b.m) / 6) * nt;
         int ia = a.index * nt, ib = (u ? b.mirror : b.index) * nt;
         double v = 0, w = 0;
-        for (int q = lane; q < nt; q += 32) {
+        // Preserve the original warp reduction order while skipping zero weights.
+        const int first = weight == f ? 0 : (begin / 32) * 32;
+        const int last = weight == f ? nt : end;
+        for (int q = first + lane; q < last; q += 32) {
             double pp = pi[ia + q], tt = tau[ia + q];
             v += weight[q] *
                  (a.pol == b.pol ? pp * pi[ib + q] + tt * tau[ib + q] : pp * tau[ib + q] + tt * pi[ib + q]);
@@ -217,13 +220,15 @@ __global__ void contract(const F *x, F *hj, F *jj, const ShellMode *modes, int k
     hj[ij] = times_i(hv);
     jj[ij] = times_i(jv);
 }
-__global__ void accumulate(C *output, const F *delta, const ShellMode *modes, int n) {
+__global__ void accumulate(C *output, const F *delta, const ShellMode *modes, int n, int *invalid) {
     int ij = blockIdx.x * blockDim.x + threadIdx.x;
     if (ij >= n * n)
         return;
     double inv = (1. / modes[ij % n].scale) / modes[ij / n].scale;
     output[ij].x += delta[ij].x * inv;
     output[ij].y += delta[ij].y * inv;
+    if (!isfinite(output[ij].x) || !isfinite(output[ij].y))
+        atomicExch(invalid, 1);
 }
 template <class T> void upload_array(Buffer<T> &b, const std::vector<T> &v) {
     b.reserve(v.size());
@@ -231,16 +236,56 @@ template <class T> void upload_array(Buffer<T> &b, const std::vector<T> &v) {
 }
 struct ShellStorage {
     Buffer<ShellMode> modes;
-    Buffer<double> pi, tau, angular, f;
+    Buffer<C> mirror_matrix;
+    Buffer<int> invalid;
+    Buffer<double> pi, tau, angular, f, nodes;
+    Buffer<int> first_row;
     Buffer<F> den, rhs, vh, feedback, t, work;
     void gemm(int m, int n, int k, const F *a, const F *b, F *c, float beta) {
         F x = make_cuFloatComplex(1, 0), y = make_cuFloatComplex(beta, 0);
         CHECK(cublasCgemm(device().blas, CUBLAS_OP_N, CUBLAS_OP_N, m, n, k, &x, a, m, b, k, &y, c, m));
     }
 };
+ShellStorage &shell_storage() {
+    static ShellStorage storage;
+    return storage;
+}
+// One thread advances a fixed (m, theta) pair through all spherical degrees.
+__global__ void angular_grid(const double *nodes, const int *first_row, int order, int sector,
+                             int half, int m0, double *d, double *pi, double *tau) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= half) return;
+    const int m = m0 + 6*int(blockIdx.y), k = abs(m);
+    const double x = nodes[t], sine = sqrt((1.-x)*(1.+x));
+    double v = (m < 0 && k % 2) ? -1. : 1., prev = 0.;
+    for (int h = 1; h <= k; ++h)
+        v *= sine * sqrt((2.*h-1)/(2*h));
+    for (int l = k; l <= order; ++l) {
+        const double sm = sqrt(double(l*l-k*k));
+        if (l > 0) {
+            const int first_m = -l + (sector+l)%6;
+            const size_t idx = size_t(first_row[l]+(m-first_m)/6)*half+t;
+            if (sine != 0.) {
+                d[idx] = v;
+                pi[idx] = m*v/sine;
+                tau[idx] = (l*x*v-sm*prev)/sine;
+            } else {
+                const double parity = x < 0 && l%2 ? -1. : 1.;
+                const double ratio = k == 1 ? .5*sqrt(double(l*(l+1))) *
+                                              (m < 0 ? -1. : 1.)*parity*x : 0.;
+                d[idx] = k ? 0. : parity;
+                pi[idx] = m*ratio;
+                tau[idx] = x*ratio;
+            }
+        }
+        const double next = ((2*l+1)*x*v-sm*prev)/sqrt(double((l+1)*(l+1)-k*k));
+        prev = v;
+        v = next;
+    }
+}
 // Keep one LU on the GPU. Stage the initial and dressed RHS in host RAM.
 void tiled_shell(ShellStorage &s, Matrix &t, const std::vector<ShellMode> &modes, int k,
-                 int eigen, int nt, double material, double inv_eps, int tile) {
+                 int eigen, int nt, int begin, int end, double material, double inv_eps, int tile) {
     auto &d = device();
     const int n = t.n;
     tile = std::min(tile, n);
@@ -249,7 +294,7 @@ void tiled_shell(ShellStorage &s, Matrix &t, const std::vector<ShellMode> &modes
     s.rhs.reserve(kn);
     s.vh.reserve(kn);
     assemble<<<(size_t(n) * (n + 1) / 2 + 3) / 4, 128>>>(
-        s.modes.p, n, k, eigen, s.pi.p, s.tau.p, s.angular.p, s.f.p, nt, material, inv_eps,
+        s.modes.p, n, k, eigen, s.pi.p, s.tau.p, s.angular.p, s.f.p, nt, begin, end, material, inv_eps,
         s.den.p, s.rhs.p, s.vh.p);
     CHECK(cudaGetLastError());
     CHECK(cudaMemcpy(rhs.data(), s.rhs.p, kn * sizeof(F), cudaMemcpyDeviceToHost));
@@ -319,34 +364,68 @@ void tiled_shell(ShellStorage &s, Matrix &t, const std::vector<ShellMode> &modes
     s.feedback.release();
 }
 } // namespace
-void cuda_shell_action(Matrix &t, const std::vector<ShellMode> &modes, int k, int eigen,
+void cuda_prepare_angular(const std::vector<double> &x, int order, int sector, int rows, bool first_layer) {
+    auto &s = shell_storage();
+    const int half = int(x.size())/2;
+    if (first_layer) {
+        std::vector<int> offsets(order+1);
+        int count = 0;
+        for (int l = 1; l <= order; ++l) {
+            offsets[l] = count;
+            const int first_m = -l+(sector+l)%6;
+            if (first_m <= l) count += (l-first_m)/6+1;
+        }
+        if (count != rows) throw std::runtime_error("inconsistent angular mode ordering");
+        upload_array(s.first_row, offsets);
+    }
+    const size_t length = size_t(rows)*half;
+    s.angular.reserve(length);
+    s.pi.reserve(length);
+    s.tau.reserve(length);
+    s.nodes.reserve(half);
+    CHECK(cudaMemcpy(s.nodes.p, x.data(), half*sizeof(double), cudaMemcpyHostToDevice));
+    const int m0 = -order+(sector+order)%6;
+    if (m0 > order) return;
+    angular_grid<<<dim3((half+63)/64,(order-m0)/6+1),64>>>(s.nodes.p, s.first_row.p, order, sector, half,
+                                                           m0, s.angular.p, s.pi.p, s.tau.p);
+    CHECK(cudaGetLastError());
+}
+bool cuda_shell_action(Matrix &t, const std::vector<ShellMode> &modes, int k, int eigen,
                        const std::vector<double> &pi, const std::vector<double> &tau,
-                       const std::vector<double> &angular, const std::vector<double> &f, int nt,
-                       double material, double inv_eps) {
-    static ShellStorage s;
+                       const std::vector<double> &angular, const std::vector<double> &f, int nt, int begin, int end,
+                       double material, double inv_eps, bool resident, bool first_layer, bool checkpoint, bool reuse_angles) {
+    auto &s = shell_storage();
     auto &d = device();
     int n = t.n;
     upload_array(s.modes, modes);
-    upload_array(s.pi, pi);
-    upload_array(s.tau, tau);
-    upload_array(s.angular, angular);
-    upload_array(s.f, f);
+    if (!reuse_angles) {
+        if (!pi.empty()) {
+            upload_array(s.pi, pi);
+            upload_array(s.tau, tau);
+            upload_array(s.angular, angular);
+        }
+        upload_array(s.f, f);
+    }
     s.den.reserve(size_t(k) * k);
     const char *tile_setting = std::getenv("IITM_CUDA_TILE");
     if (tile_setting || n > 16000) {
         const int tile = tile_setting ? std::stoi(tile_setting) : 256;
         if (tile < 1)
             throw std::invalid_argument("IITM_CUDA_TILE must be positive");
-        tiled_shell(s, t, modes, k, eigen, nt, material, inv_eps, tile);
-        return;
+        tiled_shell(s, t, modes, k, eigen, nt, begin, end, material, inv_eps, tile);
+        return true;
     }
     s.rhs.reserve(size_t(k) * n);
     s.vh.reserve(size_t(k) * n);
     s.feedback.reserve(size_t(k) * n);
     s.t.reserve(size_t(n) * n);
-    d.upload(d.a, t);
-    scaled_input<<<(n * n + 255) / 256, 256>>>(d.a.p, s.t.p, s.modes.p, n);
-    assemble<<<(size_t(n) * (n + 1) / 2 + 3) / 4, 128>>>(s.modes.p, n, k, eigen, s.pi.p, s.tau.p, s.angular.p, s.f.p, nt,
+    auto &matrix = resident && eigen < 0 ? s.mirror_matrix : d.a;
+    if (!resident || first_layer)
+        d.upload(matrix, t);
+    s.invalid.reserve(1);
+    CHECK(cudaMemset(s.invalid.p, 0, sizeof(int)));
+    scaled_input<<<(n * n + 255) / 256, 256>>>(matrix.p, s.t.p, s.modes.p, n);
+    assemble<<<(size_t(n) * (n + 1) / 2 + 3) / 4, 128>>>(s.modes.p, n, k, eigen, s.pi.p, s.tau.p, s.angular.p, s.f.p, nt, begin, end,
                                        material, inv_eps, s.den.p, s.rhs.p, s.vh.p);
     CHECK(cudaGetLastError());
     s.gemm(k, n, n, s.vh.p, s.t.p, s.feedback.p, 0);
@@ -361,7 +440,14 @@ void cuda_shell_action(Matrix &t, const std::vector<ShellMode> &modes, int k, in
     d.check_info();
     contract<<<(n * n + 255) / 256, 256>>>(s.rhs.p, s.vh.p, s.feedback.p, s.modes.p, k, n, n);
     s.gemm(n, n, n, s.t.p, s.vh.p, s.feedback.p, 1);
-    accumulate<<<(n * n + 255) / 256, 256>>>(d.a.p, s.feedback.p, s.modes.p, n);
+    accumulate<<<(n * n + 255) / 256, 256>>>(matrix.p, s.feedback.p, s.modes.p, n, s.invalid.p);
     CHECK(cudaGetLastError());
-    d.download(t, d.a);
+    int invalid;
+    CHECK(cudaMemcpy(&invalid, s.invalid.p, sizeof(invalid), cudaMemcpyDeviceToHost));
+    if (invalid)
+        throw std::runtime_error("nonfinite CUDA layer");
+    if (resident && !checkpoint)
+        return false;
+    d.download(t, matrix);
+    return true;
 }
