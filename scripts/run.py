@@ -13,7 +13,7 @@ from pathlib import Path
 import subprocess
 import time
 import numpy as np
-from average import average, supports_native_blocks
+from average import average, supports_native_blocks, check_native_order
 from refinement import (GIB, accuracy_flags, accuracy_options, adaptive_grids, passes, available_ram,
                         worker_ram, so3_ram, mode_counts, cpu_workers)
 import math
@@ -249,12 +249,16 @@ def run_case(case, args, root, qualified, average_pool=None, previous_average=No
         failed_gpu = True
     last_probe = 0
 
-    def work(key, backend, stop, slot, threads, cpu_set, standing_packet):
+    def work(key, backend, stop, slot, threads, cpu_set, standing_packet, mirror_packet):
         try:
             tiled = L > 256
             if backend == "cuda" and tiled not in qualified:
                 gpu_gate(root, args, tiled=tiled)
                 qualified.append(tiled)
+            job = args
+            if mirror_packet:
+                job = copy.copy(args)
+                job.checkpoint_every = args.mirror_packet_layers
             execute(
                 folder,
                 case,
@@ -262,7 +266,7 @@ def run_case(case, args, root, qualified, average_pool=None, previous_average=No
                 stop,
                 backend,
                 threads,
-                args,
+                job,
                 cpu_set=cpu_set,
                 standing_packet=standing_packet,
             )
@@ -355,11 +359,13 @@ def run_case(case, args, root, qualified, average_pool=None, previous_average=No
                             dict(case=case, error=repr(error)),
                         )
                         continue
-                # Prefer a large unsplit sector on CUDA when progress is tied.
-                key = max(
-                    available,
-                    key=lambda k: (done[k], backend == "cuda" and k[0] in (1, 2)),
-                )
+                # Keep the cheaper mirror sectors on CPU while CUDA handles an unsplit sector.
+                mirror_layers = getattr(args, "mirror_packet_layers", 0)
+                unsplit_on_gpu = mirror_layers and any(name == "cuda" and k[0] in (1, 2)
+                                                        for k, name in active.values())
+                key = max(available, key=lambda k: (
+                    bool(backend == "cpu" and unsplit_on_gpu and k[0] in (0, 3)),
+                    done[k], backend == "cuda" and k[0] in (1, 2)))
                 # A fast GPU consumes a packet in seconds; throttle failed GPU
                 # probes only. Keep the CPU tail short when it can strand the GPU.
                 if backend == "cuda" and args.fast_layers:
@@ -372,10 +378,12 @@ def run_case(case, args, root, qualified, average_pool=None, previous_average=No
                 packet = args.chunk
                 native_layers = getattr(args, "standing_packet_layers", 0)
                 standing_packet = bool(cpu_set and key[0] in (1, 2) and native_layers)
+                mirror_packet = backend == "cpu" and unsplit_on_gpu and key[0] in (0, 3)
                 if args.fast_layers and backend == "cpu" and args.device == "hybrid":
-                    packet = min(packet, native_layers if standing_packet else 8)
+                    cpu_packet = native_layers if standing_packet else 8
+                    packet = min(packet, mirror_layers if mirror_packet else cpu_packet)
                 stop = min(nr, done[key] + packet)
-                active[pool.submit(work, key, backend, stop, slot, threads, cpu_set, standing_packet)] = (
+                active[pool.submit(work, key, backend, stop, slot, threads, cpu_set, standing_packet, mirror_packet)] = (
                     key,
                     name,
                 )
@@ -648,8 +656,14 @@ def main(argv=None, auto_default=False, prepared_geometry=None):
     for L, nr, nt in (args.case or []) + ([args.refine_if_needed] if args.refine_if_needed else []):
         if not (1 <= L <= 368 and nr > 0 and nt >= 2 and nt % 2 == 0):
             p.error("invalid L, radial or polar grid")
-        if L > 256 and not (args.matrix_only and args.fast_layers):
-            p.error("orders above 256 require --fast-layers --matrix-only")
+        if L > 256:
+            if not args.fast_layers:
+                p.error("orders above 256 require --fast-layers")
+            if not args.matrix_only:
+                try:
+                    check_native_order(L, bin_dir / "compact_so3")
+                except (ValueError, MemoryError) as exc:
+                    p.error(str(exc))
         if L > 256 and args.device != "cuda" and args.cpu_workers > 1:
             meminfo = Path("/proc/meminfo")
             if meminfo.is_file():

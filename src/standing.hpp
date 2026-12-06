@@ -73,6 +73,8 @@ inline void transpose_product(const RealArray &a, const RealArray &b, RealArray 
     dgemm_("T", "N", &a.cols, &b.cols, &a.rows, &alpha, a.data.data(), &a.rows,
            b.data.data(), &b.rows, &beta, c.data.data(), &c.rows);
 }
+#include "grouped_material.hpp"
+
 struct ReducedShell {
     RealArray tangential, radial, bridge, den;
     bool prepare(const RealArray &vt, const RealArray &vr, const std::vector<int> &electric,
@@ -425,16 +427,24 @@ struct StandingBlock {
         int q = electric.size();
         auto f = fourier(g, r, theta, L);
         RealArray vt(n, n), vr(q, q);
-        material_rows(
-            b, a, f, norm, g, r, dr, 0, n,
-            [&](int i, int j, Z tangential, Z radial) {
-                double v =
-                    ms[i].pol == ms[j].pol ? tangential.real() : ((ms[i].pol ? 1. : -1.) * tangential.imag());
-                vt(i, j) = vt(j, i) = v;
-                if (ms[i].pol && ms[j].pol)
-                    vr(position[i], position[j]) = vr(position[j], position[i]) = radial.real();
-            },
-            true);
+        const char *assembly = std::getenv("IITM_MATERIAL_ASSEMBLY");
+        const std::string mode = assembly ? assembly : "auto";
+        if (mode != "auto" && mode != "pairs" && mode != "blas")
+            throw std::invalid_argument("IITM_MATERIAL_ASSEMBLY expects auto, pairs or blas");
+        if (mode == "blas" || (mode == "auto" && n >= 3000 && a.half >= 48)) {
+            grouped_material(b, a, f, norm, position, g, r, dr, vt, vr);
+        } else {
+            material_rows(
+                b, a, f, norm, g, r, dr, 0, n,
+                [&](int i, int j, Z tangential, Z radial) {
+                    double v =
+                        ms[i].pol == ms[j].pol ? tangential.real() : ((ms[i].pol ? 1. : -1.) * tangential.imag());
+                    vt(i, j) = vt(j, i) = v;
+                    if (ms[i].pol && ms[j].pol)
+                        vr(position[i], position[j]) = vr(position[j], position[i]) = radial.real();
+                },
+                true);
+        }
         std::vector<double> c(q);
         for (int a = 0; a < q; a++) {
             const auto &w = waves[electric[a]];
@@ -446,12 +456,16 @@ struct StandingBlock {
             coverage += f[t];
         coverage *= 3 / M_PI;
         // coverage is the fraction of the spherical surface inside the prism.
-        // Limit the workspace for angular compression to blocks of up to 4096 modes.
-        const bool can_reduce = g.index > 1. && n >= 96 && n <= 4096 && !std::getenv("IITM_DENSE_SHELLS");
-        const bool compressed = can_reduce && coverage < .22 && reduced.prepare(vt, vr, electric, c);
+        // A thin shell has low-rank tangential and radial Gramians even when
+        // the complete sector has tens of thousands of modes. The bounded
+        // near-sphere correction and the outer Gram factors have different costs.
+        const bool can_reduce = g.index > 1. && n >= 96 && !std::getenv("IITM_DENSE_SHELLS");
+        const double outer_limit = n <= 4096 ? .22 : .1;
+        const bool compressed = can_reduce && coverage < outer_limit &&
+                                reduced.prepare(vt, vr, electric, c);
         InnerShell inner;
         const double full = dr * r * r * (g.index * g.index - 1.);
-        const bool near_sphere = can_reduce && coverage > .94 &&
+        const bool near_sphere = can_reduce && n <= 4096 && coverage > .94 &&
                                  inner.prepare(vt, vr, electric, c, full, full / (g.index * g.index));
         // For many incident columns, solve once for the radial response
         // (I + Vr C Vt_ee C)^-1 Vr, then apply it to each RHS with GEMM.

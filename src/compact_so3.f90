@@ -59,7 +59,7 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
         form='unformatted',status='old',action='read')
    call read_line(unit,line)
    read(line,*)magic,ka,ri,aspect,saved_order,nr,ntheta,sector,parity,nm
-   if(magic/='IITMHEX1'.and.magic/='IITMHEX2'.and.magic/='IITMFAC1'.and.magic/='IITMFAC2') error stop 'wrong IITM block format'
+   if(magic/='IITMHEX1'.and.magic/='IITMHEX2'.and.magic/='IITMHEX3'.and.magic/='IITMFAC1'.and.magic/='IITMFAC2'.and.magic/='IITMPLN1') error stop 'wrong IITM block format'
    if(s==0.and.p==0)then
     first_magic=magic; physics=[ka,aspect]; first_ri=ri; grid=[nr,ntheta]
    endif
@@ -85,8 +85,12 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
        if(mirror==1.and.pol(i)/=ip)z=-z
        ! Horizontal parity leaves one incident polarization in this row.
        ! Write its two contributions in the MSTM incident basis.
-       coeff(op,1,idx)=merge(z,-z,ip==1)
-       coeff(op,2,idx)=-z
+       if(size(coeff,2)==1)then
+         coeff(op,1,idx)=-z
+       else
+         coeff(op,1,idx)=merge(z,-z,ip==1)
+         coeff(op,2,idx)=-z
+       endif
       enddo
      enddo
     enddo
@@ -113,13 +117,14 @@ if(trim(arg)=='--workspace')then
  write(*,'(A,I0)') 'shared_dm_panel ',batch
 #ifdef IITM_BLAS_SO3
  write(*,'(A)') 'iitm_blocks 1'
+ write(*,'(A)') 'iitm_native_max_order 300'
 #endif
  stop
 endif
 read(arg,*)n
 call get_command_argument(2,arg);read(arg,*)nt
 blk=n*(n+2)
-if(n<1.or.n>256.or.nt<1)error stop 'invalid order/angular count'
+if(n<1.or.n>300.or.nt<1)error stop 'invalid order/angular count'
 call get_command_argument(6,arg);read(arg,*)cyclic
 if(cyclic<1)error stop "invalid symmetry order"
 call get_command_argument(7,arg);compact=trim(arg)=='compact'
@@ -127,6 +132,7 @@ native=.false.
 #ifdef IITM_BLAS_SO3
 native=trim(arg)=='iitm-blocks'
 #endif
+if(n>256.and..not.native)error stop 'large analytic orders require native IITM blocks'
 if(native.and.cyclic/=6)error stop 'native blocks require sixfold rotation'
 if(len_trim(arg)>0.and..not.(compact.or.native))error stop 'unknown storage layout'
 rows=blk
@@ -154,7 +160,7 @@ open(10,file=trim(file),access='stream',form='unformatted',status='old',action='
 read(10)theta
 close(10)
 if(native)then
- call coefficients(n,sm=smc,cyclic_order=cyclic,read_degree=read_blocks,input_path=block_folder)
+ call coefficients(n,sm=smc,cyclic_order=cyclic,read_degree=read_blocks,input_path=block_folder,mirror_polarization=.true.)
 else
  call coefficients(n,tc,smc,cyclic,compact)
 endif

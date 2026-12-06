@@ -26,7 +26,7 @@ def blocks(folder):
             magic, ka, index, aspect, L, nr, nt, sector, parity, n = h
             L, nr, n = map(int, (L, nr, n))
             if (
-                magic not in ("IITMHEX1", "IITMHEX2", "IITMFAC1", "IITMFAC2")
+                magic not in ("IITMHEX1", "IITMHEX2", "IITMHEX3", "IITMFAC1", "IITMFAC2")
                 or (int(sector), int(parity), done) != (s, p, nr)
                 or (seen and seen != h[:7])
             ):
@@ -65,6 +65,28 @@ def supports_native_blocks(binary):
     return result.returncode == 0 and "iitm_blocks 1" in result.stdout.splitlines()
 
 
+def native_order_limit(binary):
+    result = subprocess.run([binary, "--workspace"], capture_output=True, text=True, check=True)
+    for line in result.stdout.splitlines():
+        if line.startswith("iitm_native_max_order "):
+            return int(line.split()[1])
+    return 256
+
+
+def check_native_order(order, binary):
+    if order <= 256:
+        return
+    limit = native_order_limit(binary)
+    if order > limit:
+        raise ValueError(f"Native analytic order {order} exceeds this binary's limit {limit}")
+    from refinement import available_ram, so3_ram
+    required = so3_ram(order, native=True, single_incident=True)
+    available = available_ram()
+    if available and required > available:
+        raise MemoryError(f"Analytic order {order} needs approximately {required/2**30:.1f} GiB; "
+                          f"{available/2**30:.1f} GiB available")
+
+
 def average(folder, wavelength, binary, threads, angles, diagnostics=None):
     with tempfile.TemporaryDirectory(dir=folder, prefix="mstm-") as name:
         tmp = Path(name)
@@ -83,9 +105,13 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
         power = 0.0
         extinction_sum = 0.0
         max_column_defect = 0.0
+        checked_order = None
         for L, ms, v, mirrored in blocks(folder):
-            if L > 256:
-                raise ValueError("analytic averaging supports orders up to 256; use orientations.py for this grid")
+            if L > 256 and checked_order != L:
+                if not native:
+                    raise ValueError("Analytic orders above 256 require native IITM hexagonal blocks")
+                check_native_order(L, binary)
+                checked_order = L
             if mirrored and native:
                 continue
             if packed is None and not native:

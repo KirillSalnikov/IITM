@@ -20,7 +20,7 @@ COMMON = $(CXXFLAGS) -std=c++17 -fopenmp $(BLAS_CPPFLAGS)
 BUILD = build
 MSTM = third_party/mstm
 HEADERS = src/material.hpp src/dense_layer.hpp src/special.hpp src/standing.hpp src/dense.hpp
-HEX_HEADERS = src/prism_normal.hpp src/interface_layer.hpp
+HEX_HEADERS = src/grouped_material.hpp src/prism_normal.hpp src/interface_layer.hpp
 CORE = src/hex.cpp src/dense.cpp
 
 .PHONY: all check check-cuda
@@ -50,7 +50,12 @@ $(BUILD)/dense_cuda.o: src/dense_cuda.cu src/fast_cuda.hpp src/dense.hpp | $(BUI
 $(BUILD)/check_shifted_sphere: tests/shifted_sphere.cpp src/interface_layer.hpp $(HEADERS) src/dense.cpp | $(BUILD)
 	$(CXX) $(COMMON) $< src/dense.cpp $(OPENBLAS) -o $@
 
-check: $(BUILD)/check_shifted_sphere $(BUILD)/iitm_mesh_cpu $(BUILD)/iitm_hex_cpu $(BUILD)/compact_so3
+$(BUILD)/check_high_order_so3: $(MSTM)/so3_recurrences.f90 $(MSTM)/so3_average.f90 tests/high_order_so3.f90 | $(BUILD)
+	mkdir -p $(BUILD)/high-order-mods
+	gfortran -O2 -cpp -ffree-line-length-none -ffpe-trap=overflow,invalid,zero -J$(BUILD)/high-order-mods $^ -o $@
+
+check: $(BUILD)/check_high_order_so3 $(BUILD)/check_shifted_sphere $(BUILD)/iitm_mesh_cpu $(BUILD)/iitm_hex_cpu $(BUILD)/compact_so3
+	$(BUILD)/check_high_order_so3
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check.py
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_obj.py
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_absorption.py

@@ -38,7 +38,7 @@ const Grid &unit_panel(int nodes) {
 }
 // Composite quadrature. Put interfaces on panel boundaries and smooth the polar
 // endpoints where the arc on a sphere first meets a vertex or face of the solid.
-Grid panels(int count, std::vector<double> cuts, bool smooth) {
+Grid panels(int count, std::vector<double> cuts, bool smooth, bool midpoint = false) {
     std::sort(cuts.begin(), cuts.end());
     cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
     int n = int(cuts.size()) - 1;
@@ -50,8 +50,16 @@ Grid panels(int count, std::vector<double> cuts, bool smooth) {
         int cumulative = std::lround(remaining * (cuts[j + 1] - cuts.front()) / (cuts.back() - cuts.front()));
         int nodes = 2 + cumulative - assigned;
         assigned = cumulative;
-        const auto &local = unit_panel(nodes);
         double width = cuts[j + 1] - cuts[j];
+        if (midpoint) {
+            const double step = width / nodes;
+            for (int t = 0; t < nodes; ++t) {
+                g.x.push_back(cuts[j] + (t + .5) * step);
+                g.w.push_back(step);
+            }
+            continue;
+        }
+        const auto &local = unit_panel(nodes);
         for (int t = 0; t < nodes; t++) {
             double u = local.x[t], jac = width;
             if (smooth) {
@@ -443,7 +451,7 @@ struct FileLock {
 int main(int argc, char **argv) try {
     if (argc != 12 && argc != 13)
         throw std::runtime_error(
-            "usage: ka index aspect L Nr Ntheta sector parity cpu|cuda folder stop_after_layer [fitted]");
+            "usage: ka index aspect L Nr Ntheta sector parity cpu|cuda folder stop_after_layer [fitted|midpoint]");
     double ka = std::stod(argv[1]), aspect = std::stod(argv[3]);
     const Z ri = material_index(argv[2]);
     if (ri.imag() && std::getenv("IITM_FAST_LAYERS"))
@@ -466,7 +474,10 @@ int main(int argc, char **argv) try {
     if (face_normal && !ri.imag())
         throw std::invalid_argument("face-normal layers require a passive absorbing index");
     bool fitted = argc == 13;
-    if (fitted && std::string(argv[12]) != "fitted")
+    const bool midpoint = fitted && std::string(argv[12]) == "midpoint";
+    if (midpoint && (face_normal || ri.imag()))
+        throw std::invalid_argument("midpoint radial panels require a lossless radial column");
+    if (fitted && !midpoint && std::string(argv[12]) != "fitted")
         throw std::runtime_error("unknown quadrature");
     auto ms = modes(L, sector, parity);
     int n = int(ms.size());
@@ -475,7 +486,7 @@ int main(int argc, char **argv) try {
     const std::string id = "s" + std::to_string(sector) + "p" + std::to_string(parity);
     FileLock lock(dir / (id + ".lock"));
     std::ostringstream key;
-    key << std::setprecision(17) << (face_normal ? "IITMFAC" : "IITMHEX") << (fitted ? "2 " : "1 ") << ka << ' ' << index_token(ri) << ' ' << aspect
+    key << std::setprecision(17) << (face_normal ? "IITMFAC" : "IITMHEX") << (midpoint ? "3 " : (fitted ? "2 " : "1 ")) << ka << ' ' << index_token(ri) << ' ' << aspect
         << ' ' << L << ' ' << nr << ' ' << nt << ' ' << sector << ' ' << parity << ' ' << n;
     double flat = ka * std::cbrt(4 * M_PI / (3 * (std::sqrt(3.) / 2) * aspect));
     Geometry g{flat / std::sqrt(3.), flat / 2, flat * aspect / 2, ri.real(), ri.imag(), face_normal, nt};
@@ -487,7 +498,7 @@ int main(int argc, char **argv) try {
         for (double r : {g.side, g.halfheight, std::hypot(g.apothem, g.halfheight)})
             if (r > rmin && r < hi)
                 cuts.push_back(r);
-        radii = panels(nr, cuts, false);
+        radii = panels(nr, cuts, false, midpoint);
     } else {
         radii = gauss(nr, rmin, std::hypot(g.side, g.halfheight));
         theta = gauss(nt, -1, 1);

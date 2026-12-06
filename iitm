@@ -4,6 +4,13 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
+if sys.argv[1:2] in (["staged-column"], ["average-blocks"]):
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "experiments" / "radial_order"))
+    if sys.argv[1] == "staged-column":
+        from staged_column import main
+    else:
+        from average_order import main
+    sys.exit(main(sys.argv[2:]))
 if sys.argv[1:2] == ["series"]:
     from size_series import main
     sys.exit(main(sys.argv[2:], auto_default=True))

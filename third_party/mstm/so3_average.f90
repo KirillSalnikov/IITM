@@ -21,9 +21,10 @@ abstract interface
  end subroutine
 end interface
 contains
-subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_path)
+subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_path,mirror_polarization)
          integer,intent(in)::nodr,cyclic_order
-         logical,optional,intent(in)::compact_rows
+         logical,optional,intent(in)::compact_rows,mirror_polarization
+         logical::single_incident
          procedure(degree_reader),optional::read_degree
          character(*),optional,intent(in)::input_path
          complex(BEM_SO3_STORAGE_KIND),optional,intent(inout)::tc(:,:,:,:)
@@ -45,6 +46,10 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
          complex(8)::sum1,sum2
          real(8)::coupling(nodr)
 #endif
+         single_incident=.false.
+         if(present(mirror_polarization))single_incident=mirror_polarization
+         if(single_incident.and.(.not.present(read_degree).or.modulo(cyclic_order,2)/=0)) &
+           error stop "mirror polarization requires native even-order sectors"
          nodrw=2*nodr
          nblk=nodr*(nodr+2)
          row_index=[(i,i=1,nblk)]
@@ -102,7 +107,7 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
            enddo
           enddo
          enddo
-         allocate(packed_degree(2,2,count_l))
+         allocate(packed_degree(2,merge(1,2,single_incident),count_l))
          if(present(read_degree))then
             if(.not.present(input_path))error stop 'missing degree input path'
             call read_degree(input_path,nodr,vmax,degree_offset,pp,packed_degree)
@@ -149,16 +154,37 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
                      do t=-n,n
                         tn=n*(n+1)+t
                         call vcfunc(v,w,-t,n,vc)
-                        do l=max(lo,abs(v-t)),hi
-                           kl=l*(l+1)+t-v
 #ifdef IITM_BLAS_SO3
-                           am(:,:,l,slot)=am(:,:,l,slot)+vc(l)*packed_degree(:,:,degree_offset(t,v/cyclic_order,n)+l)
+                        if(single_incident)then
+                          do l=max(lo,abs(v-t)),hi
+                            am(:,2,l,slot)=am(:,2,l,slot)+vc(l)*packed_degree(:,1,degree_offset(t,v/cyclic_order,n)+l)
+                          enddo
+                        else
+                          do l=max(lo,abs(v-t)),hi
+                            am(:,:,l,slot)=am(:,:,l,slot)+vc(l)*packed_degree(:,:,degree_offset(t,v/cyclic_order,n)+l)
+                          enddo
+                        endif
 #else
-                           am(:,:,l,slot)=am(:,:,l,slot)+vc(l)*tc(:,row_index(tn),:,kl)
-#endif
+                        do l=max(lo,abs(v-t)),hi
+                          kl=l*(l+1)+t-v
+                          am(:,:,l,slot)=am(:,:,l,slot)+vc(l)*tc(:,row_index(tn),:,kl)
                         enddo
+#endif
                      enddo
                   enddo
+#ifdef IITM_BLAS_SO3
+!                    ip = mod(l + n + op,2) for the native mirror-parity sectors.
+!                    This sign is constant throughout the sum over azimuth t.
+                  if(single_incident)then
+                    do slot=1,nv
+                      do l=lo,hi
+                        fl=merge(1d0,-1d0,modulo(l+n,2)==1)
+                        am(1,1,l,slot)= fl*am(1,2,l,slot)
+                        am(2,1,l,slot)=-fl*am(2,2,l,slot)
+                      enddo
+                    enddo
+                  endif
+#endif
                   do k=1,2
                      do m=-n,n
                         u=m-(2*k-3)
@@ -357,37 +383,76 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
 
             enddo
 end subroutine coefficients
+! Only four rotation functions enter the Mueller expansion. At high degree
+! advance each fixed pair of indices directly (Wigner small-d recurrence).
+subroutine scattering_rotations(x,degree,rot)
+ real(8),intent(in)::x
+ integer,intent(in)::degree
+ real(8),intent(out)::rot(4,0:degree)
+ real(8)::j,a,b,den
+ integer::i,k
+ integer,parameter::m(4)=[0,2,2,2], q(4)=[0,0,-2,2]
+ rot=0d0
+ rot(1,0)=1d0
+ if(degree>=1)rot(1,1)=x
+ if(degree>=2)then
+   rot(2,2)=sqrt(6d0)*(1d0-x)*(1d0+x)/4
+   rot(3,2)=((1d0-x)/2)**2
+   rot(4,2)=((1d0+x)/2)**2
+ endif
+ do k=1,4
+   do i=max(2,m(k)+1),degree
+     j=dble(i)
+     den=sqrt((j*j-m(k)**2)*(j*j-q(k)**2))
+     a=(2*j-1)*(j*x-dble(m(k)*q(k))/(j-1))/den
+     b=j/(j-1)*sqrt(((j-1)**2-m(k)**2)*((j-1)**2-q(k)**2))/den
+     rot(k,i)=a*rot(k,i-1)-b*rot(k,i-2)
+   enddo
+ enddo
+end subroutine
+
+subroutine legacy_scattering_rotations(x,degree,rot)
+ real(8),intent(in)::x
+ integer,intent(in)::degree
+ real(8),intent(out)::rot(4,0:degree)
+ real(8),allocatable::dc(:,:)
+ integer::n,k
+ allocate(dc(-2:2,0:degree*(degree+2)))
+ call rotcoef(x,2,degree,dc)
+ rot=0d0
+ do n=0,degree
+   k=n*(n+1)
+   rot(1,n)=dc(0,k)
+   if(n>=2)rot(2:4,n)=[dc(2,k),dc(2,k-2),dc(2,k+2)]
+ enddo
+end subroutine
+
          subroutine ranorienscatmatrixcalc(ct,smc,nodrexp,sm)
          implicit none
-         integer :: nodrexp,n,nn0,nnp2,nnm2
-         real(8) :: smc(4,4,0:nodrexp),sm(4,4),dc(-2:2,0:nodrexp*(nodrexp+2)), &
-                    ct
-!
-!     dc is the normalized generalized spherical function
-!     dc(k,n*(n+1)+m) = ((n-k)!(n+m)!/(n+k)!/(n-m)!)^(1/2) D^k_{mn},
-!     where D^k_{mn} is defined in M&M JOSA 96
-!
-         call rotcoef(ct,2,nodrexp,dc)
+         integer :: nodrexp,n
+         real(8) :: smc(4,4,0:nodrexp),sm(4,4),rot(4,0:nodrexp),ct
+         if(nodrexp>512)then
+           call scattering_rotations(ct,nodrexp,rot)
+         else
+           call legacy_scattering_rotations(ct,nodrexp,rot)
+         endif
          sm=0.d0
          do n=0,nodrexp
-            nn0=n*(n+1)
-            nnp2=nn0+2
-            nnm2=nn0-2
-            sm(1,1)=sm(1,1)+dc(0,nn0)*smc(1,1,n)
-            sm(1,4)=sm(1,4)+dc(0,nn0)*smc(1,4,n)
-            sm(4,1)=sm(4,1)+dc(0,nn0)*smc(4,1,n)
-            sm(4,4)=sm(4,4)+dc(0,nn0)*smc(4,4,n)
+            sm(1,1)=sm(1,1)+rot(1,n)*smc(1,1,n)
+            sm(1,4)=sm(1,4)+rot(1,n)*smc(1,4,n)
+            sm(4,1)=sm(4,1)+rot(1,n)*smc(4,1,n)
+            sm(4,4)=sm(4,4)+rot(1,n)*smc(4,4,n)
             if(n.ge.2) then
-               sm(1,2)=sm(1,2)+dc(2,nn0)*smc(1,2,n)
-               sm(2,4)=sm(2,4)+dc(2,nn0)*smc(2,4,n)
-               sm(3,4)=sm(3,4)+dc(2,nn0)*smc(3,4,n)
-               sm(1,3)=sm(1,3)+dc(2,nn0)*smc(1,3,n)
-               sm(3,1)=sm(3,1)+dc(2,nn0)*smc(3,1,n)
-               sm(4,2)=sm(4,2)+dc(2,nn0)*smc(4,2,n)
-               sm(2,2)=sm(2,2)+dc(2,nnm2)*smc(2,2,n)+dc(2,nnp2)*smc(3,3,n)
-               sm(2,3)=sm(2,3)+dc(2,nnm2)*smc(2,3,n)+dc(2,nnp2)*smc(3,2,n)
-               sm(3,3)=sm(3,3)-dc(2,nnm2)*smc(2,2,n)+dc(2,nnp2)*smc(3,3,n)
-               sm(3,2)=sm(3,2)+dc(2,nnm2)*smc(2,3,n)-dc(2,nnp2)*smc(3,2,n)
+               sm(1,2)=sm(1,2)+rot(2,n)*smc(1,2,n)
+               sm(2,4)=sm(2,4)+rot(2,n)*smc(2,4,n)
+               sm(3,4)=sm(3,4)+rot(2,n)*smc(3,4,n)
+               sm(1,3)=sm(1,3)+rot(2,n)*smc(1,3,n)
+               sm(3,1)=sm(3,1)+rot(2,n)*smc(3,1,n)
+               sm(4,2)=sm(4,2)+rot(2,n)*smc(4,2,n)
+               sm(2,2)=sm(2,2)+rot(3,n)*smc(2,2,n)+rot(4,n)*smc(3,3,n)
+               sm(2,3)=sm(2,3)+rot(3,n)*smc(2,3,n)+rot(4,n)*smc(3,2,n)
+               sm(3,3)=sm(3,3)-rot(3,n)*smc(2,2,n)+rot(4,n)*smc(3,3,n)
+               sm(3,2)=sm(3,2)+rot(3,n)*smc(2,3,n)-rot(4,n)*smc(3,2,n)
             endif
          enddo
          sm(2,1)=sm(1,2)

@@ -24,13 +24,14 @@ def mode_counts(L):
     return [sum((l-s)//6-(-l-1-s)//6 for l in range(1,L+1)) for s in range(6)]
 
 
-def so3_ram(L, native=False):
+def so3_ram(L, native=False, single_incident=False):
     n=L*(L+2)
     counts=mode_counts(L)
     # sum of same-residue pairs is the number of packed degree elements.
     q=2*L+3
     input_bytes = 0 if native else 64*n*max(counts)
-    return (input_bytes+64*sum(c*c for c in counts)+192*L**2*q
+    bytes_per_pair = 32 if native and single_incident else 64
+    return (input_bytes+bytes_per_pair*sum(c*c for c in counts)+192*L**2*q
             +4096*L*q + 8*(2*L+1)*(2*(2*L//6)+1)*L + 1*GIB)
 
 

@@ -24,18 +24,26 @@ INDEX = 1.3116
 
 
 
-def starting_grids(cases, last_sizes, coarse_started, average_gib, native=False):
-    """Start finer when two successive sizes failed to converge on their finest grid pair."""
+def starting_grids(cases, last_sizes, coarse_started, average_gib, native=False, root=None):
+    """Start at the middle grid when both preceding sizes required their finest grid.
+
+    A successful middle/fine pair is sufficient evidence to try it again.
+    The new size still has to pass its own full Mueller and LDR comparison.
+    """
     if len(cases) != 3 or coarse_started or len(last_sizes) < 2:
         return cases
     last_order = cases[-1][0]
     if last_order > 256 or so3_ram(last_order, native) > average_gib * GIB:
         return cases
     for row in last_sizes[-2:]:
-        if (row.get('state') != 'average_computed_refinement_open'
+        if (row.get('state') not in ('average_checked_1pct', 'average_computed_refinement_open')
                 or row.get('max_mueller_delta_pct') is None or row.get('relative_LDR_delta_pct') is None
                 or len(grids(row['ka_eq'])) != 3 or row.get('L') != grids(row['ka_eq'])[-1][0]):
             return cases
+        if row['state'] == 'average_checked_1pct':
+            first = 'L{}-r{}-t{}'.format(*grids(row['ka_eq'])[0])
+            if root is None or not (root/f"node-{row['node']:03d}"/first/'series_average.json').is_file():
+                return cases
     return cases[1:]
 
 
@@ -111,13 +119,17 @@ def run_node_grids(root, row, qualified, args, last_sizes, folder, average_pool)
     else:
         cases = grids(x)
         first = folder / 'L{}-r{}-t{}'.format(*cases[0])
-        cases = starting_grids(cases, last_sizes, first.exists(), args.average_gib, args.native_blocks)
+        cases = starting_grids(cases, last_sizes, first.exists(), args.average_gib, args.native_blocks, root)
     streak = 0
     for level, case in enumerate(cases):
         L,nr,nt=case
         if L>368:
             break
         opts.cpu_workers=cpu_workers(device, x, L, nt)
+        # A mirror block has two smaller charts. Amortize conversion back to T
+        # and disk writes while unsplit blocks keep the GPU busy.
+        opts.mirror_packet_layers = min(32,opts.chunk) if (
+            opts.fast_layers and device == 'hybrid' and 75 <= x <= 95 and L >= 150) else 0
         if opts.layer_rule == "face-normal":
             ram = available_ram()
             per_worker = worker_ram(L,nt,opts.layer_rule)

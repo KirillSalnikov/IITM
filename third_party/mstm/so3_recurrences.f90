@@ -7,7 +7,7 @@ integer :: initialized_order=0
 contains
 subroutine init(n)
 integer,intent(in)::n
-integer::nbc,i,j
+integer::nbc,i,j,last_sum
 if(n<=initialized_order)return
 initialized_order=n
 nbc=2*n+4
@@ -17,12 +17,17 @@ fnr(0)=0d0
 do i=1,2*nbc
  fnr(i)=sqrt(dble(i))
 enddo
+! vcfunc couples degrees at most n and n/2 in the SO(3) contraction.
+! Entries beyond their largest seed (2*(n+n/2)+1) are never read.
+! Filling the far unused corner overflows binary64 above particle order 256.
+last_sum=3*n+2
 bcof(0,0)=1d0
 do i=0,nbc-1
- do j=i+1,nbc
+ do j=i+1,min(nbc,last_sum-i)
   bcof(i,j)=fnr(i+j)*bcof(i,j-1)/fnr(j)
   bcof(j,i)=bcof(i,j)
  enddo
+ if(2*(i+1)>last_sum)exit
  bcof(i+1,i+1)=fnr(2*i+2)*fnr(2*i+1)*bcof(i,i)/fnr(i+1)/fnr(i+1)
 enddo
 end subroutine
@@ -31,11 +36,68 @@ module bem_mstm_special
 use bem_mstm_constants
 implicit none
 contains
+! Two endpoint recursions meet in the oscillatory region. Fix their
+! relative sign at two adjacent degrees (one may be a node), and use
+! sum_J |<n m,l k|J,m+k>|^2=1 for the normalization.
+subroutine matched_coupling(m,n,k,l,v)
+ integer,intent(in)::m,n,k,l
+ real(8),intent(out)::v(0:n+l)
+ integer::lo,hi,p,w,mk
+ real(8)::up(0:n+l),a,b,c,upper,lower,ratio,center
+ mk=m+k
+ hi=n+l
+ lo=max(abs(n-l),abs(mk))
+ v=0d0
+ v(hi)=1d0
+ if(lo==hi)return
+ v(hi-1)=dble(l*m-k*n)*fnr(2*hi-1)/(fnr(l)*fnr(n)*fnr(hi+mk)*fnr(hi-mk))
+ if(hi-lo>1)then
+   center=dble(n)*(n+1)+dble(l)*(l+1)+2d0*m*k
+   p=max(lo+1,min(hi-1,nint(sqrt(center+.25d0)-.5d0)))
+   do w=hi,p+1,-1
+     call recurrence(w,a,b,c)
+     v(w-2)=(b*v(w-1)-v(w)/a)/c
+     if(abs(v(w-2))>1d100)v(w-2:hi)=v(w-2:hi)*1d-100
+   enddo
+   up(lo)=1d0
+   do w=lo+1,p
+     call recurrence(w,a,b,c)
+     up(w)=a*b*up(w-1)
+     if(w>lo+1)up(w)=up(w)-a*c*up(w-2)
+     if(abs(up(w))>1d100)up(lo:w)=up(lo:w)*1d-100
+   enddo
+   lower=max(abs(up(p-1)),abs(up(p)))
+   upper=max(abs(v(p-1)),abs(v(p)))
+   up(lo:p)=up(lo:p)/lower
+   v(p-1:hi)=v(p-1:hi)/upper
+   ratio=dot_product(up(p-1:p),v(p-1:p))/dot_product(up(p-1:p),up(p-1:p))
+   v(lo:p-1)=ratio*up(lo:p-1)
+ endif
+ v(lo:hi)=v(lo:hi)/sqrt(dot_product(v(lo:hi),v(lo:hi)))
+contains
+ subroutine recurrence(j,alpha,beta,gamma)
+   integer,intent(in)::j
+   real(8),intent(out)::alpha,beta,gamma
+   alpha=2*j*fnr(2*j+1)*fnr(2*j-1)/(fnr(j+mk)*fnr(j-mk)*fnr(n-l+j)*fnr(l-n+j)*fnr(hi-j+1)*fnr(hi+j+1))
+   if(j==1)then
+     beta=.5d0*(m-k)
+   else
+     beta=(dble(m-k)*j*(j-1)-dble(mk)*n*(n+1)+dble(mk)*l*(l+1))/(2d0*j*(j-1))
+   endif
+   gamma=0d0
+   if(j>lo+1)gamma=fnr(j-mk-1)*fnr(j+mk-1)*fnr(l-n+j-1)*fnr(n-l+j-1)*fnr(hi-j+2)*fnr(hi+j)/(2d0*(j-1)*fnr(2*j-3)*fnr(2*j-1))
+ end subroutine
+end subroutine
+
          subroutine vcfunc(m,n,k,l,vcn)
          use bem_mstm_constants
          implicit none
          integer :: m,n,k,l,wmax,wmin,w,mk
          real(8) :: vcn(0:n+l),t1,t2,t3,vcmax,vctest,rat
+         if(initialized_order>512)then
+            call matched_coupling(m,n,k,l,vcn)
+            return
+         endif
          vcn=0.d0
          wmax=n+l
          wmin=max(abs(n-l),abs(m+k))

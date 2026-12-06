@@ -211,6 +211,22 @@ def check_accuracy_cli(folder):
     assert run.difference(samples[0],zero)["relative_LDR_180"] is None
 
 
+def check_series_grid_choice(folder):
+    cases = series.grids(26.)
+    previous = [dict(node=n, ka_eq=26., L=cases[-1][0], state="average_checked_1pct",
+                     max_mueller_delta_pct=.4, relative_LDR_delta_pct=.3) for n in (1,2)]
+    def select(started=False):
+        return series.starting_grids(cases, previous, started, 46, True, folder)
+    assert select() == cases
+    for row in previous:
+        cache = folder/f"node-{row['node']:03d}"/'L{}-r{}-t{}'.format(*cases[0])/'series_average.json'
+        cache.parent.mkdir(parents=True,exist_ok=True)
+        cache.write_text("{}")
+    assert select() == cases[1:] and select(True) == cases
+    previous[-1]['L']=cases[1][0]
+    assert select() == cases
+
+
 def check_series_restart(folder):
     # The first average may finish in the background. Retain its blocks until
     # both outputs are validated and do not launch a conditional third grid.
@@ -323,6 +339,29 @@ def check_standing_restart(folder):
         assert not (resume / "s1p0.standing").exists()
 
 
+def check_grouped_material(folder):
+    for group, parity in ((0, 0), (0, 1), (1, 0), (2, 1), (3, 0)):
+        args = (group, parity, 24, True)
+        with patch.dict(os.environ, IITM_MATERIAL_ASSEMBLY="pairs"):
+            expected = sector(folder / f"pairs-{group}-{parity}", *args, fast=True, order=24)
+        with patch.dict(os.environ, IITM_MATERIAL_ASSEMBLY="blas"):
+            actual = sector(folder / f"blas-{group}-{parity}", *args, fast=True, order=24)
+        np.testing.assert_allclose(actual, expected, rtol=2e-11, atol=2e-13)
+
+
+def check_midpoint_checkpoint(folder):
+    dest = folder / "midpoint"
+    dest.mkdir()
+    cmd = [here / "iitm_hex_cpu", "6", "1.3116", "1.65", "14", "24", "64", "1", "0", "cpu", dest]
+    env = dict(os.environ, IITM_FAST_LAYERS="1", OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
+    subprocess.run([*cmd, "8", "midpoint"], env=env, stdout=subprocess.DEVNULL, check=True)
+    with (dest / "s1p0.bin").open("rb") as stream:
+        assert stream.readline().split()[0] == b"IITMHEX3"
+    wrong = subprocess.run([*cmd, "24", "fitted"], env=env, capture_output=True)
+    assert wrong.returncode and b"incompatible" in wrong.stderr
+    subprocess.run([*cmd, "24", "midpoint"], env=env, stdout=subprocess.DEVNULL, check=True)
+
+
 def check_cuda_angles(folder):
     for case, (aspect, sector, fitted, tiled) in enumerate((
         (.25, 0, True, False), (1.6495721976846451, 1, True, False),
@@ -368,7 +407,10 @@ if __name__ == "__main__":
         compact = compact_error(folder)
         check_native_average(folder)
         check_accuracy_cli(folder)
+        check_series_grid_choice(folder/"grid-selection")
         check_series_restart(folder)
+        check_grouped_material(folder)
+        check_midpoint_checkpoint(folder)
         check_standing_restart(folder)
         check_chart_selection(folder)
         print(
