@@ -4,6 +4,9 @@
 #include <cusolverDn.h>
 #include <stdexcept>
 #include <string>
+#include <cstdlib>
+#include <cstdint>
+#include <dlfcn.h>
 namespace {
 using C = cuDoubleComplex;
 static_assert(sizeof(C) == sizeof(Z), "FP64 complex ABI");
@@ -35,16 +38,51 @@ template <class T> struct Buffer {
 struct Device {
     cublasHandle_t blas;
     cusolverDnHandle_t solver;
+    cusolverDnParams_t params;
     Buffer<C> a, b, c, work;
     Buffer<int> piv, info;
+    Buffer<int64_t> wide_piv;
+    Buffer<unsigned char> generic_work;
+    Buffer<unsigned char> irs_work;
+    Buffer<C> irs_solution;
+    Buffer<cuFloatComplex> refine_a,refine_rhs,refine_work;
+    Buffer<C> refine_residual;
+    Buffer<unsigned long long> refine_norm;
+    Buffer<unsigned long long> refine_scale;
+    Buffer<int> batch_error;
+    bool batched=false;
+    void* emulation_library=nullptr;
+    cublasHandle_t emulation_blas=nullptr;
+    decltype(&cublasZgemm) emulation_zgemm=nullptr;
+    decltype(&cublasDestroy) emulation_destroy=nullptr;
+    std::vector<unsigned char> host_work;
     Device() {
         CHECK(cublasCreate(&blas));
         CHECK(cusolverDnCreate(&solver));
+        CHECK(cusolverDnCreateParams(&params));
         info.reserve(1);
     }
     ~Device() {
+        if(emulation_blas)emulation_destroy(emulation_blas);
+        if(emulation_library)dlclose(emulation_library);
+        cusolverDnDestroyParams(params);
         cusolverDnDestroy(solver);
         cublasDestroy(blas);
+    }
+    cublasStatus_t zgemm(cublasOperation_t op_a,cublasOperation_t op_b,int m,int n,int k,
+        const C* alpha,const C* a,int lda,const C* b,int ldb,const C* beta,C* c,int ldc){
+        const char* path=std::getenv("IITM_CUBLAS13_PATH");
+        if(!path)return cublasZgemm(blas,op_a,op_b,m,n,k,alpha,a,lda,b,ldb,beta,c,ldc);
+        if(!emulation_library){
+            emulation_library=dlopen(path,RTLD_NOW|RTLD_LOCAL|RTLD_DEEPBIND);
+            if(!emulation_library)throw std::runtime_error(std::string("cuBLAS 13 load: ")+dlerror());
+            auto create=reinterpret_cast<decltype(&cublasCreate)>(dlsym(emulation_library,"cublasCreate_v2"));
+            emulation_destroy=reinterpret_cast<decltype(&cublasDestroy)>(dlsym(emulation_library,"cublasDestroy_v2"));
+            emulation_zgemm=reinterpret_cast<decltype(&cublasZgemm)>(dlsym(emulation_library,"cublasZgemm_v2"));
+            if(!create || !emulation_destroy || !emulation_zgemm)throw std::runtime_error("cuBLAS 13 entry point missing");
+            CHECK(create(&emulation_blas));
+        }
+        return emulation_zgemm(emulation_blas,op_a,op_b,m,n,k,alpha,a,lda,b,ldb,beta,c,ldc);
     }
     void upload(Buffer<C> &dev, const Matrix &mat) {
         dev.reserve(mat.a.size());
@@ -66,7 +104,137 @@ Device &device() {
 }
 } // namespace
 namespace {
+__global__ void refine_norms(const C* a,size_t na,const C* b,size_t nb,unsigned long long* norms){
+    const size_t index=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    if(index<na){const double v=isfinite(a[index].x)&&isfinite(a[index].y)?fmax(fabs(a[index].x),fabs(a[index].y)):INFINITY;atomicMax(norms,(unsigned long long)__double_as_longlong(v));}
+    if(index<nb){const double v=isfinite(b[index].x)&&isfinite(b[index].y)?fmax(fabs(b[index].x),fabs(b[index].y)):INFINITY;atomicMax(norms+1,(unsigned long long)__double_as_longlong(v));}
+}
+__global__ void refine_float(const C* input,cuFloatComplex* output,size_t count,double scale){
+    const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    if(i<count)output[i]=make_cuFloatComplex(float(input[i].x*scale),float(input[i].y*scale));
+}
+__global__ void refine_double(const cuFloatComplex* input,C* output,size_t count,double scale,bool add){
+    const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    if(i<count){C v=make_cuDoubleComplex(double(input[i].x)*scale,double(input[i].y)*scale);
+        output[i]=add?cuCadd(output[i],v):v;}
+}
+void refine_max(Device& d,const C* a,size_t na,const C* b,size_t nb,double* maxima){
+    d.refine_norm.reserve(2);CHECK(cudaMemset(d.refine_norm.p,0,2*sizeof(unsigned long long)));
+    refine_norms<<<(std::max(na,nb)+255)/256,256>>>(a,na,b,nb,d.refine_norm.p);
+    CHECK(cudaGetLastError());CHECK(cudaMemcpy(maxima,d.refine_norm.p,2*sizeof(double),cudaMemcpyDeviceToHost));
+}
+__global__ void refine_scaled_float(const C* input,cuFloatComplex* output,size_t count,const unsigned long long* norms,int which){
+    const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    const double v=__longlong_as_double(norms[which]),scale=v>0?1./v:1.;
+    if(i<count)output[i]=make_cuFloatComplex(float(input[i].x*scale),float(input[i].y*scale));
+}
+__global__ void refine_scaled_double(const cuFloatComplex* input,C* output,size_t count,const unsigned long long* norms,bool add){
+    const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    const double a=__longlong_as_double(norms[0]),b=__longlong_as_double(norms[1]);
+    const double scale=a>0?b/a:0;
+    if(i<count){C v=make_cuDoubleComplex(double(input[i].x)*scale,double(input[i].y)*scale);output[i]=add?cuCadd(output[i],v):v;}
+}
+__global__ void refine_check(const unsigned long long* scale,const unsigned long long* residual,const int* info,int* error){
+    if(threadIdx.x || blockIdx.x)return;
+    const double a=__longlong_as_double(scale[0]),b=__longlong_as_double(scale[1]),r=__longlong_as_double(residual[1]);
+    if(!(a>0) || !isfinite(a) || !isfinite(b) || !isfinite(r) || r>1e-12*b)atomicOr(error,4);
+    if(*info)atomicOr(error,2);
+}
+__global__ void refine_info(const int* info,int* error){if(!threadIdx.x && !blockIdx.x && *info)atomicOr(error,2);}
+void batched_factor(Device& d,Buffer<C>& den,Buffer<C>& rhs,int n,int columns){
+    const size_t na=size_t(n)*n,nb=size_t(n)*columns;
+    d.refine_scale.reserve(2);d.refine_norm.reserve(2);d.refine_a.reserve(na);d.refine_rhs.reserve(nb);
+    d.irs_solution.reserve(nb);d.refine_residual.reserve(nb);d.piv.reserve(n);
+    CHECK(cudaMemsetAsync(d.refine_scale.p,0,2*sizeof(unsigned long long)));
+    refine_norms<<<(std::max(na,nb)+255)/256,256>>>(den.p,na,rhs.p,nb,d.refine_scale.p);
+    refine_scaled_float<<<(na+255)/256,256>>>(den.p,d.refine_a.p,na,d.refine_scale.p,0);
+    refine_scaled_float<<<(nb+255)/256,256>>>(rhs.p,d.refine_rhs.p,nb,d.refine_scale.p,1);
+    CHECK(cudaGetLastError());int work=0;
+    CHECK(cusolverDnCgetrf_bufferSize(d.solver,n,n,d.refine_a.p,n,&work));d.refine_work.reserve(work);
+    CHECK(cusolverDnCgetrf(d.solver,n,n,d.refine_a.p,n,d.refine_work.p,d.piv.p,d.info.p));
+    refine_info<<<1,1>>>(d.info.p,d.batch_error.p);
+    CHECK(cusolverDnCgetrs(d.solver,CUBLAS_OP_N,n,columns,d.refine_a.p,n,d.piv.p,d.refine_rhs.p,n,d.info.p));
+    refine_info<<<1,1>>>(d.info.p,d.batch_error.p);
+    refine_scaled_double<<<(nb+255)/256,256>>>(d.refine_rhs.p,d.irs_solution.p,nb,d.refine_scale.p,false);
+    const C minus=make_cuDoubleComplex(-1,0),one=make_cuDoubleComplex(1,0);
+    for(int iteration=0;iteration<4;++iteration){
+        CHECK(cudaMemcpyAsync(d.refine_residual.p,rhs.p,nb*sizeof(C),cudaMemcpyDeviceToDevice));
+        CHECK(d.zgemm(CUBLAS_OP_N,CUBLAS_OP_N,n,columns,n,&minus,den.p,n,d.irs_solution.p,n,&one,d.refine_residual.p,n));
+        if(iteration==3){
+            CHECK(cudaMemsetAsync(d.refine_norm.p,0,2*sizeof(unsigned long long)));
+            refine_norms<<<(nb+255)/256,256>>>(rhs.p,nb,d.refine_residual.p,nb,d.refine_norm.p);
+            refine_check<<<1,1>>>(d.refine_scale.p,d.refine_norm.p,d.info.p,d.batch_error.p);
+            break;
+        }
+        refine_scaled_float<<<(nb+255)/256,256>>>(d.refine_residual.p,d.refine_rhs.p,nb,d.refine_scale.p,1);
+        CHECK(cusolverDnCgetrs(d.solver,CUBLAS_OP_N,n,columns,d.refine_a.p,n,d.piv.p,d.refine_rhs.p,n,d.info.p));
+        refine_info<<<1,1>>>(d.info.p,d.batch_error.p);
+        refine_scaled_double<<<(nb+255)/256,256>>>(d.refine_rhs.p,d.irs_solution.p,nb,d.refine_scale.p,true);
+    }
+    CHECK(cudaGetLastError());std::swap(rhs.p,d.irs_solution.p);std::swap(rhs.cap,d.irs_solution.cap);
+}
 void factor_solve(Device &d, Buffer<C> &den, Buffer<C> &rhs, int n, int columns) {
+    if(d.batched && std::getenv("IITM_CUDA_IRS")){batched_factor(d,den,rhs,n,columns);return;}
+    if(std::getenv("IITM_CUDA_IRS") && !std::getenv("IITM_CUDA_VENDOR_IRS")) {
+        const size_t na=size_t(n)*n,nb=size_t(n)*columns;
+        double scale[2];refine_max(d,den.p,na,rhs.p,nb,scale);
+        if(scale[1]==0){CHECK(cudaMemset(rhs.p,0,nb*sizeof(C)));return;}
+        if(!(scale[0]>0 && std::isfinite(scale[0]) && std::isfinite(scale[1])))
+            throw std::runtime_error("invalid CUDA refinement input norm");
+        d.refine_a.reserve(na);d.refine_rhs.reserve(nb);d.piv.reserve(n);
+        d.irs_solution.reserve(nb);d.refine_residual.reserve(nb);
+        refine_float<<<(na+255)/256,256>>>(den.p,d.refine_a.p,na,1./scale[0]);
+        refine_float<<<(nb+255)/256,256>>>(rhs.p,d.refine_rhs.p,nb,1./scale[1]);
+        CHECK(cudaGetLastError());int work=0;
+        CHECK(cusolverDnCgetrf_bufferSize(d.solver,n,n,d.refine_a.p,n,&work));d.refine_work.reserve(work);
+        CHECK(cusolverDnCgetrf(d.solver,n,n,d.refine_a.p,n,d.refine_work.p,d.piv.p,d.info.p));d.check_info();
+        CHECK(cusolverDnCgetrs(d.solver,CUBLAS_OP_N,n,columns,d.refine_a.p,n,d.piv.p,d.refine_rhs.p,n,d.info.p));
+        refine_double<<<(nb+255)/256,256>>>(d.refine_rhs.p,d.irs_solution.p,nb,scale[1]/scale[0],false);
+        CHECK(cudaGetLastError());
+        const C minus=make_cuDoubleComplex(-1,0),one=make_cuDoubleComplex(1,0);
+        for(int iteration=0;iteration<5;++iteration){
+            CHECK(cudaMemcpy(d.refine_residual.p,rhs.p,nb*sizeof(C),cudaMemcpyDeviceToDevice));
+            CHECK(d.zgemm(CUBLAS_OP_N,CUBLAS_OP_N,n,columns,n,&minus,den.p,n,
+                             d.irs_solution.p,n,&one,d.refine_residual.p,n));
+            double residual[2];refine_max(d,rhs.p,nb,d.refine_residual.p,nb,residual);
+            if(std::isfinite(residual[1]) && residual[1]<=1e-12*residual[0]){
+                d.check_info();std::swap(rhs.p,d.irs_solution.p);std::swap(rhs.cap,d.irs_solution.cap);return;
+            }
+            refine_float<<<(nb+255)/256,256>>>(d.refine_residual.p,d.refine_rhs.p,nb,1./scale[1]);
+            CHECK(cudaGetLastError());
+            CHECK(cusolverDnCgetrs(d.solver,CUBLAS_OP_N,n,columns,d.refine_a.p,n,d.piv.p,d.refine_rhs.p,n,d.info.p));
+            refine_double<<<(nb+255)/256,256>>>(d.refine_rhs.p,d.irs_solution.p,nb,scale[1]/scale[0],true);
+            CHECK(cudaGetLastError());
+        }
+        throw std::runtime_error("CUDA refinement did not reach relative residual 1e-12; resume this block on CPU");
+    }
+    if(std::getenv("IITM_CUDA_VENDOR_IRS")) {
+        d.piv.reserve(n);d.irs_solution.reserve(size_t(n)*columns);
+        size_t bytes=0;
+        CHECK(cusolverDnZCgesv_bufferSize(d.solver,n,columns,den.p,n,d.piv.p,rhs.p,n,
+                                        d.irs_solution.p,n,nullptr,&bytes));
+        d.irs_work.reserve(bytes);int iterations=0;
+        CHECK(cusolverDnZCgesv(d.solver,n,columns,den.p,n,d.piv.p,rhs.p,n,
+                              d.irs_solution.p,n,d.irs_work.p,bytes,&iterations,d.info.p));
+        d.check_info();
+        std::swap(rhs.p,d.irs_solution.p);std::swap(rhs.cap,d.irs_solution.cap);
+        return;
+    }
+    if (!std::getenv("IITM_CUDA_LEGACY_LU")) {
+        size_t dev_bytes=0,host_bytes=0;
+        d.wide_piv.reserve(n);
+        CHECK(cusolverDnXgetrf_bufferSize(d.solver,d.params,n,n,CUDA_C_64F,den.p,n,CUDA_C_64F,
+                                        &dev_bytes,&host_bytes));
+        d.generic_work.reserve(dev_bytes);
+        if(d.host_work.size()<host_bytes)d.host_work.resize(host_bytes);
+        CHECK(cusolverDnXgetrf(d.solver,d.params,n,n,CUDA_C_64F,den.p,n,d.wide_piv.p,CUDA_C_64F,
+                              d.generic_work.p,dev_bytes,d.host_work.data(),host_bytes,d.info.p));
+        d.check_info();
+        CHECK(cusolverDnXgetrs(d.solver,d.params,CUBLAS_OP_N,n,columns,CUDA_C_64F,den.p,n,
+                              d.wide_piv.p,CUDA_C_64F,rhs.p,n,d.info.p));
+        d.check_info();
+        return;
+    }
     int work = 0;
     d.piv.reserve(n);
     CHECK(cusolverDnZgetrf_bufferSize(d.solver, n, n, den.p, n, &work));
@@ -79,7 +247,7 @@ void factor_solve(Device &d, Buffer<C> &den, Buffer<C> &rhs, int n, int columns)
 void multiply(Device &d, int n, const Buffer<C> &a, const Buffer<C> &b, Buffer<C> &c, double alpha,
               double beta) {
     C x = make_cuDoubleComplex(alpha, 0), y = make_cuDoubleComplex(beta, 0);
-    CHECK(cublasZgemm(d.blas, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &x, a.p, n, b.p, n, &y, c.p, n));
+    CHECK(d.zgemm(CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &x, a.p, n, b.p, n, &y, c.p, n));
 }
 __global__ void identity(C *out, int n) {
     for (size_t i = blockDim.x * blockIdx.x + threadIdx.x; i < size_t(n) * n;
@@ -89,6 +257,7 @@ __global__ void identity(C *out, int n) {
 } // namespace
 void cuda_solve(Matrix &a, Matrix &rhs) {
     auto &d = device();
+    d.batched=false;
     d.upload(d.a, a);
     d.upload(d.b, rhs);
     factor_solve(d, d.a, d.b, a.n, rhs.columns());
@@ -98,6 +267,7 @@ void cuda_solve(Matrix &a, Matrix &rhs) {
 // matrix buffers are needed: each dead factor is reused for the next input.
 void cuda_update(Matrix &T, const Matrix &hh, const Matrix &jh, const Matrix &hj, const Matrix &jj) {
     auto &d = device();
+    d.batched=false;
     int n = T.n;
     d.upload(d.a, T);
     d.upload(d.b, hh);
@@ -114,6 +284,7 @@ void cuda_update(Matrix &T, const Matrix &hh, const Matrix &jh, const Matrix &hj
     d.download(T, d.b);
 }
 
+#include "mesh_cuda_kernels.inc"
 #include "fast_cuda.hpp"
 #include <cstdlib>
 namespace {

@@ -18,7 +18,7 @@ from refinement import (GIB, accuracy_flags, accuracy_options, adaptive_grids, p
                         worker_ram, so3_ram, mode_counts, cpu_workers)
 import math
 
-bin_dir = Path(__file__).resolve().parents[1] / "build"
+bin_dir = Path(os.environ.get('IITM_BIN_DIR',Path(__file__).resolve().parents[1] / "build"))
 
 
 def acquire_gpu():
@@ -586,7 +586,8 @@ def main(argv=None, auto_default=False, prepared_geometry=None):
     if not args.out and not args.plan:
         p.error("supply -o DIR")
     wants_policy = any((args.auto, args.accuracy is not None, args.strict, args.min_grid,
-                        args.max_grids is not None, args.ldr_percent is not None, args.plan))
+                        args.max_grids is not None, args.ldr_percent is not None, args.plan,
+                        args.convergence_quantity!='mueller-and-ldr'))
     if wants_policy and (args.case or args.refine_if_needed or args.matrix_only):
         p.error("automatic convergence requires analytic averaging and automatically selected grids")
     auto = wants_policy or (auto_default and not (args.case or args.refine_if_needed or args.matrix_only))

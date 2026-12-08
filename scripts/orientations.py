@@ -64,7 +64,7 @@ def scattered(folder, incident, tile):
     out = np.empty_like(incident)
     # A physical block and its mirror have the same coefficients. Apply both
     # sets of incident waves while each column tile is resident.
-    for _, group in groupby(blocks(folder), key=lambda entry: entry[2].filename):
+    for _, group in groupby(blocks(folder), key=lambda entry: getattr(entry[2], 'filename', id(entry[2]))):
         partners = []
         sources = []
         for _, modes, matrix, mirrored in group:

@@ -1,0 +1,138 @@
+{
+  "date": "2026-12-08",
+  "gpu": "NVIDIA GeForce RTX 5080",
+  "cpu": "AMD Ryzen 9 9950X3D",
+  "cpu_threads": 8,
+  "architecture": "sm_120",
+  "wavelength_um": 0.355,
+  "refractive_index_real": 1.3243,
+  "geometry_sha256": "19648a74cd90252143a3ddbf9de0bcc5a61f10b239b99117d7a3473f45433847",
+  "concurrency": "Three other MBS GPU workers active; shared-card observations, no exclusive GPU benchmark.",
+  "convergence_scope": "Fixed-grid arithmetic equivalence; not an absolute error bound or final grid-convergence certification.",
+  "speedup_claim": "No demonstrated tenfold GPU speedup; CPU remains faster on shared GPU in these full controls.",
+  "checks": [
+    {
+      "passed": true,
+      "max_all16_delta_over_M11": 4.7391599180133385e-15,
+      "angles": 1801,
+      "elements": 16,
+      "CPU_GPU_seconds": {
+        "cpu": 2.134552272967994,
+        "cuda": 11.445948582142591
+      },
+      "partial_block_controls": [
+        {
+          "L": 12,
+          "Nr": 48,
+          "Ntheta": 66,
+          "layers": 8,
+          "backend": "cpu",
+          "repeat": 0,
+          "seconds": 0.1093688050750643,
+          "relative_T_difference": 0.0
+        },
+        {
+          "L": 12,
+          "Nr": 48,
+          "Ntheta": 66,
+          "layers": 8,
+          "backend": "cuda",
+          "repeat": 0,
+          "seconds": 4.249392478028312,
+          "relative_T_difference": 7.157902510172513e-16
+        },
+        {
+          "L": 12,
+          "Nr": 48,
+          "Ntheta": 66,
+          "layers": 8,
+          "backend": "cuda",
+          "repeat": 1,
+          "seconds": 0.07365260599181056,
+          "relative_T_difference": 7.157902510172513e-16
+        },
+        {
+          "L": 46,
+          "Nr": 728,
+          "Ntheta": 1014,
+          "layers": 8,
+          "backend": "cpu",
+          "repeat": 0,
+          "seconds": 1.7078405900392681,
+          "relative_T_difference": 0.0
+        },
+        {
+          "L": 46,
+          "Nr": 728,
+          "Ntheta": 1014,
+          "layers": 8,
+          "backend": "cuda",
+          "repeat": 0,
+          "seconds": 28.416311998153105,
+          "relative_T_difference": 7.495473075580231e-14
+        },
+        {
+          "L": 46,
+          "Nr": 728,
+          "Ntheta": 1014,
+          "layers": 8,
+          "backend": "cuda",
+          "repeat": 1,
+          "seconds": 20.29792339587584,
+          "relative_T_difference": 7.495473075580231e-14
+        }
+      ],
+      "solver_options": {
+        "IITM_MESH_WAVE_SCALE": "1",
+        "IITM_MESH_VERTICAL_PARITY": "0",
+        "IITM_MESH_SINGLE_LU": "1",
+        "IITM_CUDA_IRS": "1",
+        "IITM_MESH_GPU_ASSEMBLY": "1",
+        "IITM_MESH_BATCH_LAYERS": "1",
+        "IITM_MESH_PERSISTENT": "1"
+      },
+      "binary_sha256": {
+        "iitm_mesh_cpu": "063a34734d36b5a27647419910c1b1c63382d1b941bfa5ad943de3b76bc02267",
+        "iitm_mesh_cuda": "2573c760665706af796db814bdf67844414b974f905199e839d379f46d40a169",
+        "compact_so3": "2fcee516bb03aaff63652e8837c49ff12a06a5d619962340fb41080f20a480a8"
+      },
+      "ka": 0.09968525474888343,
+      "grid": [
+        12,
+        48,
+        66
+      ]
+    },
+    {
+      "passed": true,
+      "ka": 2.138645589641098,
+      "grid": [
+        24,
+        48,
+        96
+      ],
+      "max_all16_delta_over_M11": 1.0759305205012831e-14,
+      "angles": 1801,
+      "elements": 16,
+      "CPU_GPU_seconds": {
+        "cpu": 3.7146382317878306,
+        "cuda": 27.653386526973918
+      },
+      "partial_block_controls": [],
+      "solver_options": {
+        "IITM_MESH_WAVE_SCALE": "1",
+        "IITM_MESH_VERTICAL_PARITY": "0",
+        "IITM_MESH_SINGLE_LU": "1",
+        "IITM_CUDA_IRS": "1",
+        "IITM_MESH_GPU_ASSEMBLY": "1",
+        "IITM_MESH_BATCH_LAYERS": "1",
+        "IITM_MESH_PERSISTENT": "1"
+      },
+      "binary_sha256": {
+        "iitm_mesh_cpu": "063a34734d36b5a27647419910c1b1c63382d1b941bfa5ad943de3b76bc02267",
+        "iitm_mesh_cuda": "2573c760665706af796db814bdf67844414b974f905199e839d379f46d40a169",
+        "compact_so3": "2fcee516bb03aaff63652e8837c49ff12a06a5d619962340fb41080f20a480a8"
+      }
+    }
+  ]
+}

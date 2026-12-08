@@ -10,9 +10,14 @@ import shutil
 import subprocess
 import numpy as np
 from refinement import available_ram, GIB
+from mesh_worker import MeshWorker
 
 
 def shape_flags(parser, default_aspect):
+    parser.add_argument('--scaled-waves', action='store_true',
+                        help='scale outgoing radial waves in the mesh layer update')
+    parser.add_argument('--point-joined', action='store_true',
+                        help='allow convex closed shells joined at exactly one common vertex; verify no overlap')
     shape = parser.add_mutually_exclusive_group()
     shape.add_argument(
         "-a", "--aspect", type=float, default=default_aspect, help="prism height / flat-to-flat diameter"
@@ -34,19 +39,23 @@ def shape_flags(parser, default_aspect):
 
 def prepare(args, parser):
     if not args.shape:
+        if args.point_joined or args.scaled_waves:
+            parser.error('--point-joined and --scaled-waves require --shape')
         if args.symmetry != "auto":
             parser.error("--symmetry none requires --shape")
         return None
     from obj_geometry import core_geometry, inspect_obj
 
     try:
-        v, tri, meta = inspect_obj(args.shape, args.symmetry)
+        v, tri, meta = inspect_obj(args.shape, args.symmetry, args.point_joined)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     meta["cyclic"] = meta["rotation_order"] if args.symmetry == "auto" else 1
     meta["use_horizontal"] = meta["horizontal_mirror"] and args.symmetry == "auto"
     meta["use_inversion"] = meta["inversion"] and not meta["use_horizontal"] and args.symmetry == "auto"
     meta["use_vertical"] = meta["vertical_mirror"] and args.symmetry == "auto"
+    meta['self_vertical'] = bool(args.point_joined and meta['use_vertical'] and meta['cyclic']==2)
+    meta['scaled_waves'] = args.scaled_waves
     meta["backend"] = "analytic_hex" if meta["hex_aspect"] and args.symmetry == "auto" else "mesh"
     meta["inner_radius"], meta["outer_radius"], meta["core_material"] = core_geometry(v, tri)
     if meta["backend"] == "analytic_hex":
@@ -74,8 +83,32 @@ def layouts(L, meta):
                 yield s, parity, np.array(ms)
 
 
-def block_path(folder, sector, parity):
-    return folder / f"obj-s{sector}-p{parity}.bin"
+def block_path(folder, sector, parity, vertical=-1):
+    suffix = f'-v{vertical}' if vertical>=0 else ''
+    return folder / f"obj-s{sector}-p{parity}{suffix}.bin"
+
+
+def vertical_projection(ms, vertical):
+    """Columns are orthonormal eigenvectors of reflection phi -> -phi."""
+    keep = [i for i, (_,m,p) in enumerate(ms) if m>0 or (m==0 and p%2==vertical)]
+    reduced = ms[keep]
+    basis = np.zeros((len(ms),len(keep)))
+    lookup = {tuple(row):i for i,row in enumerate(ms)}
+    for j,(l,m,p) in enumerate(reduced):
+        basis[keep[j],j] = 1 if m==0 else 1/np.sqrt(2)
+        if m:
+            basis[lookup[l,-m,p],j] = (-1)**int(vertical+p+m)/np.sqrt(2)
+    return reduced,basis
+
+
+def kernel_layouts(L,meta):
+    for s,p,ms in layouts(L,meta):
+        if meta.get('self_vertical'):
+            for v in (0,1):
+                reduced,_ = vertical_projection(ms,v)
+                if len(reduced):yield s,p,v,reduced
+        else:
+            yield s,p,-1,ms
 
 
 def mesh_blocks(folder, info):
@@ -83,28 +116,46 @@ def mesh_blocks(folder, info):
     meta = info["shape"]
     cyclic = meta["cyclic"]
     for s, parity, ms in layouts(L, meta):
-        path = block_path(folder, s, parity)
-        with path.open("rb") as f:
-            h = f.readline().split()
-            done = int(f.readline())
-            offset = f.tell()
-        n = len(ms)
-        if (
-            len(h) != 11
-            or h[0] != b"IITMOBJ1"
-            or h[1].decode() != meta["sha256"]
-            or [float(h[2]), passive_index(h[3].decode())] != [info["ka"], info["index"]]
-            or list(map(int, h[4:])) != [L, nr, nt, cyclic, s, parity, n]
-            or done != nr
-            or path.stat().st_size != offset + 16 * n * n
-        ):
-            raise ValueError(f"incomplete or incompatible {path}")
-        matrix = np.memmap(path, mode="r", dtype=np.complex128, offset=offset, shape=(n, n), order="F")
-        yield L, ms, matrix, False
+        if meta.get('self_vertical'):
+            complete = np.zeros((len(ms),len(ms)),complex)
+            for vertical in (0,1):
+                reduced,basis = vertical_projection(ms,vertical)
+                if not len(reduced):continue
+                v = load_mesh_block(folder,info,s,parity,reduced,vertical)
+                complete += basis@v@basis.T
+            yield L,ms,complete,False
+            continue
+        v = load_mesh_block(folder,info,s,parity,ms)
+        yield L, ms, v, False
         if meta["use_vertical"] and s != (-s) % cyclic:
             mirror = ms.copy()
             mirror[:, 1] *= -1
-            yield L, mirror, matrix, True
+            yield L, mirror, v, True
+
+
+def load_mesh_block(folder,info,s,parity,ms,vertical=-1):
+    L,nr,nt = info['grid']
+    meta = info['shape']
+    cyclic = meta['cyclic']
+    path = block_path(folder, s, parity,vertical)
+    with path.open("rb") as f:
+        h = f.readline().split()
+        done = int(f.readline())
+        offset = f.tell()
+    n = len(ms)
+    if (
+        len(h) != (12 if vertical>=0 else 11)
+        or h[0] != ('IITMOBJ'+('V' if vertical>=0 else '')+('2' if meta.get('scaled_waves') else '1')).encode()
+        or h[1].decode() != meta["sha256"]
+        or [float(h[2]), passive_index(h[3].decode())] != [info["ka"], info["index"]]
+        or list(map(int, h[4:11])) != [L, nr, nt, cyclic, s, parity, n]
+        or (vertical>=0 and int(h[11])!=vertical)
+        or done != nr
+        or path.stat().st_size != offset + 16 * n * n
+    ):
+        raise ValueError(f"incomplete or incompatible {path}")
+    matrix = np.memmap(path, mode="r", dtype=np.complex128, offset=offset, shape=(n, n), order="F")
+    return matrix
 
 
 def grids(args, options, meta):
@@ -126,6 +177,19 @@ def grids(args, options, meta):
         l, r, t = min(256, max(l + 2, math.ceil(l * 1.16))), math.ceil(r * 1.4), 2 * math.ceil(t * 0.7)
 
 
+def measured_mesh_change(previous,current,ldr,options):
+    if previous.shape!=current.shape or current.shape[-2:]!=(4,4):
+        raise ValueError('incompatible Mueller arrays')
+    if not np.isfinite(previous).all() or not np.isfinite(current).all() or np.any(current[:,0,0]<=0):
+        raise ValueError('nonfinite matrix or nonpositive M11 cannot certify convergence')
+    error=float(100*np.max(np.abs(current-previous)/current[:,0,0,None,None]))
+    matrix_ok=error<=options['percent']
+    ldr_ok=ldr is not None and math.isfinite(ldr) and 100*ldr<=options['ldr_percent']
+    return dict(max_16_over_M11_pct=error,relative_LDR_180=ldr,matrix_passed=bool(matrix_ok),
+                ldr_passed=bool(ldr_ok),passed=bool(matrix_ok and
+                    (options.get('convergence_quantity')=='mueller' or ldr_ok)))
+
+
 def solve_mesh(args, options, geom, root, plan=False):
     from run import bin_dir, write, difference
     from average import average
@@ -136,7 +200,7 @@ def solve_mesh(args, options, geom, root, plan=False):
     if not proposed and args.matrix_only:
         raise ValueError("specify an explicit supported grid")
     if plan:
-        counts = [len(ms) for _, _, ms in layouts(proposed[0][0], meta)] if proposed else []
+        counts = [len(ms) for _, _, _, ms in kernel_layouts(proposed[0][0], meta)] if proposed else []
         print(
             json.dumps(
                 dict(
@@ -163,7 +227,8 @@ def solve_mesh(args, options, geom, root, plan=False):
     path = root / "input.json"
     threads = args.total_threads or args.threads or 4
     backend = "cpu" if args.device in ("auto", None, "cpu") else "cuda"
-    with (root / "run.lock").open("a+") as lock:
+    persistent=backend=='cuda' and os.environ.get('IITM_MESH_PERSISTENT')=='1'
+    with (root / "run.lock").open("a+") as lock, MeshWorker(bin_dir/'iitm_mesh_cuda',threads,persistent) as worker:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if path.exists():
             if json.loads(path.read_text()) != identity:
@@ -180,15 +245,24 @@ def solve_mesh(args, options, geom, root, plan=False):
         comparisons = []
         dest = None
         cases = list(proposed)
+        # A looser stopping policy must not regress to a coarser cached grid.
+        finest_cached=-1
+        for index,case in enumerate(cases):
+            folder=root/('L%d-r%d-t%d'%tuple(case))
+            required=[folder/name for name in ['summary.json','mueller.csv','mueller.npz','mesh.json']]
+            if all(p.is_file() for p in required):
+                if json.loads((folder/'mesh.json').read_text())==dict(**identity,grid=list(case)):
+                    finest_cached=index
+        new_layer_updates=0;reused_average_count=0
         reason = "grid_count_limit" if options["max_grids"] else "order_limit"
         for level, case in enumerate(cases):
             L, nr, nt = case
             if L > 256 or L < 1 or nr < 1 or nt < 2 or nt % 2:
                 raise ValueError("invalid OBJ grid (L 1..256, positive Nr, even Ntheta)")
-            sectors = list(layouts(L, meta))
+            sectors = list(kernel_layouts(L, meta))
             # The dense layer stores two local (K,K) matrices; the update uses up to six modal matrices.
-            nmax = max(len(ms) for _, _, ms in sectors)
-            kmax = max(len(ms) + int(ms[:, 2].sum()) for _, _, ms in sectors)
+            nmax = max(len(ms) for _, _, _, ms in sectors)
+            kmax = max(len(ms) + int(ms[:, 2].sum()) for _, _, _, ms in sectors)
             ram = (
                 16 * max(2 * kmax * kmax + nmax * nmax, kmax * kmax + 5 * nmax * nmax, 6 * nmax * nmax)
                 + 24 * nmax * nt
@@ -215,8 +289,18 @@ def solve_mesh(args, options, geom, root, plan=False):
             info = dict(**identity, grid=list(case))
             write(folder / "mesh.json", info)
             env = dict(os.environ, OPENBLAS_NUM_THREADS=str(threads), OMP_NUM_THREADS=str(threads))
-            for s, p, ms in sectors:
-                file = block_path(folder, s, p)
+            case_new_layers=0;block_files=[]
+            for s, p, vertical, ms in sectors:
+                actual_backend=backend
+                if backend=='cuda' and len(ms)<int(os.environ.get('IITM_MESH_CUDA_MIN_MODES','0')):
+                    actual_backend='cpu'
+                env['IITM_MESH_VERTICAL_PARITY'] = str(vertical)
+                env['IITM_MESH_WAVE_SCALE'] = '1' if meta.get('scaled_waves') else '0'
+                file = block_path(folder, s, p,vertical)
+                block_files.append(file)
+                before=0
+                if file.exists():
+                    with file.open('rb') as f:f.readline();before=int(f.readline())
                 # The worker validates the checkpoint header and file length also on a complete block.
                 needed = 16 * len(ms) ** 2 + 512
                 if (not file.exists() or file.stat().st_size < needed - 512) and shutil.disk_usage(
@@ -225,10 +309,13 @@ def solve_mesh(args, options, geom, root, plan=False):
                     raise OSError("insufficient free disk for OBJ block")
                 write(
                     root / "status.json",
-                    dict(stage="layers", grid=case, sector=s, parity=p, device=backend),
+                    dict(stage="layers", grid=case, sector=s, parity=p,vertical_parity=vertical,
+                         device=actual_backend,requested_device=backend,
+                         linear_solver='FP32 LU with FP64 refinement, residual <=1e-12' if actual_backend=='cuda' and os.environ.get('IITM_CUDA_IRS') else 'FP64 LU',
+                         convergence_quantity=options.get('convergence_quantity','mueller-and-ldr')),
                 )
                 cmd = [
-                    bin_dir / f"iitm_mesh_{backend}",
+                    bin_dir / f"iitm_mesh_{actual_backend}",
                     surface,
                     args.ka,
                     args.index,
@@ -236,21 +323,49 @@ def solve_mesh(args, options, geom, root, plan=False):
                     meta["cyclic"],
                     s,
                     p,
-                    backend,
+                    actual_backend,
                     file,
                     args.checkpoint_every,
                     meta["sha256"],
                 ]
-                subprocess.run(list(map(str, cmd)), check=True, env=env)
+                try:
+                    worker.run(cmd,env)
+                except subprocess.CalledProcessError:
+                    if actual_backend!='cuda' or os.environ.get('IITM_MESH_GPU_CPU_FALLBACK')!='1':raise
+                    print('CUDA block failed; resuming its last verified checkpoint on CPU',flush=True)
+                    worker.__exit__(None,None,None)
+                    cmd[0]=bin_dir/'iitm_mesh_cpu';cmd[10]='cpu'
+                    subprocess.run(list(map(str,cmd)),check=True,env=env)
+                    actual_backend='cpu_fallback'
+                with (root/'solver_execution.jsonl').open('a') as execution:
+                    print(json.dumps(dict(grid=case,sector=s,parity=p,vertical=vertical,
+                        device=actual_backend,start_layer=before,
+                        fp64_residual_tolerance=1e-12 if actual_backend=='cuda' and os.environ.get('IITM_CUDA_IRS') else None,
+                        GPU_material_assembly=actual_backend=='cuda' and bool(os.environ.get('IITM_MESH_GPU_ASSEMBLY')),
+                        persistent_cuda_worker=persistent)),file=execution)
+                case_new_layers+=nr-before
+            new_layer_updates+=case_new_layers
             dest = folder
             if args.matrix_only:
                 continue
             angles = np.linspace(0, 180, 1801)
-            diag = {}
-            power = average(folder, args.wavelength, bin_dir / "compact_so3", threads, angles, diag)
-            write(folder / "summary.json", dict(case=case, index=args.index, csca_um2=power, **diag))
+            outputs=[folder/name for name in ['summary.json','mueller.csv','mueller.npz']]
+            cached=all(p.is_file() for p in outputs)
+            if cached:
+                saved=json.loads(outputs[0].read_text())
+                cached=(saved['case']==list(case) and saved['index']==args.index and
+                        saved.get('wavelength_um',identity['wavelength'])==args.wavelength and
+                        min(p.stat().st_mtime_ns for p in outputs)>=max(p.stat().st_mtime_ns for p in block_files))
+            if cached:
+                reused_average_count+=1
+            else:
+                diag = {}
+                power = average(folder, args.wavelength, bin_dir / "compact_so3", threads, angles, diag)
+                write(folder / "summary.json", dict(case=case, index=args.index, csca_um2=power, **diag))
             with np.load(folder / "mueller.npz") as f:
                 curr = f["mueller_um2_per_sr"]
+                if curr.shape!=(1801,4,4) or not np.array_equal(f['theta_deg'],angles):
+                    raise ValueError('incompatible cached averaging angles')
             if previous is not None:
 
                 def six(m):
@@ -259,18 +374,14 @@ def solve_mesh(args, options, geom, root, plan=False):
                     )
 
                 delta = difference(six(previous), six(curr))
-                all_err = 100 * np.max(np.abs(curr - previous) / curr[:, 0, 0, None, None])
                 ldr = delta["relative_LDR_180"]
-                ok = (
-                    all_err <= options["percent"]
-                    and ldr is not None
-                    and 100 * ldr <= options["ldr_percent"]
-                )
+                measurement=measured_mesh_change(previous,curr,ldr,options)
+                ok=measurement['passed']
                 streak = streak + 1 if ok else 0
                 comparisons.append(
-                    dict(grid=case, max_16_over_M11_pct=float(all_err), relative_LDR_180=ldr)
+                    dict(grid=case,reused_average=cached,new_layer_updates=case_new_layers,**measurement)
                 )
-                if automatic and streak >= options["successive"]:
+                if automatic and streak >= options["successive"] and level>=finest_cached:
                     reason = "tolerance"
                     break
                 if args.refine_if_needed and level == len(proposed) - 1 and not ok:
@@ -291,6 +402,15 @@ def solve_mesh(args, options, geom, root, plan=False):
             reason=reason if stage in ("convergence_open", "converged") else None,
             output=dest.name if dest else None,
             comparisons=comparisons,
+            convergence_quantity=options.get('convergence_quantity','mueller-and-ldr'),
+            matrix_tolerance_percent=options['percent'],ldr_tolerance_percent=options['ldr_percent'],
+            successive_refinements_required=options['successive'],
+            matrix_converged=len(comparisons)>=options['successive'] and all(c['matrix_passed'] for c in comparisons[-options['successive']:]),
+            ldr_converged=len(comparisons)>=options['successive'] and all(c['ldr_passed'] for c in comparisons[-options['successive']:]),
+            new_layer_updates=new_layer_updates,reused_average_count=reused_average_count,
+            convergence_scope='Measured grid changes of all 16 elements divided by fine-grid M11 at each angle; '
+                +('LDR diagnostic only' if options.get('convergence_quantity')=='mueller' else 'LDR also required')
+                +'; no rigorous absolute-error guarantee',
         )
         write(root / "status.json", status)
         print(json.dumps(status))

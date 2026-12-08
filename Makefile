@@ -36,15 +36,15 @@ $(BUILD)/iitm_hex_cpu: $(CORE) $(HEADERS) $(HEX_HEADERS) | $(BUILD)
 	$(CXX) $(COMMON) $(CORE) $(OPENBLAS) -o $@
 
 $(BUILD)/iitm_hex_cuda: $(CORE) $(HEADERS) $(HEX_HEADERS) src/fast_cuda.hpp $(BUILD)/dense_cuda.o | $(BUILD)
-	$(CXX) $(COMMON) -DWITH_CUDA $(CORE) $(BUILD)/dense_cuda.o $(OPENBLAS) -lcusolver -lcublas -lcudart -o $@
+	$(CXX) $(COMMON) -DWITH_CUDA $(CORE) $(BUILD)/dense_cuda.o $(OPENBLAS) -lcusolver -lcublas -lcudart -ldl -o $@
 
 $(BUILD)/iitm_mesh_cpu: src/mesh.cpp src/dense.cpp $(HEADERS) | $(BUILD)
 	$(CXX) $(COMMON) src/mesh.cpp src/dense.cpp $(OPENBLAS) -o $@
 
 $(BUILD)/iitm_mesh_cuda: src/mesh.cpp src/dense.cpp $(HEADERS) $(BUILD)/dense_cuda.o | $(BUILD)
-	$(CXX) $(COMMON) -DWITH_CUDA src/mesh.cpp src/dense.cpp $(BUILD)/dense_cuda.o $(OPENBLAS) -lcusolver -lcublas -lcudart -o $@
+	$(CXX) $(COMMON) -DWITH_CUDA src/mesh.cpp src/dense.cpp $(BUILD)/dense_cuda.o $(OPENBLAS) -lcusolver -lcublas -lcudart -ldl -o $@
 
-$(BUILD)/dense_cuda.o: src/dense_cuda.cu src/fast_cuda.hpp src/dense.hpp | $(BUILD)
+$(BUILD)/dense_cuda.o: src/dense_cuda.cu src/fast_cuda.hpp src/dense.hpp src/mesh_cuda.hpp src/mesh_cuda_kernels.inc | $(BUILD)
 	$(NVCC) -O3 -Xcompiler=-fopenmp -std=c++17 -arch=$(ARCH) -c $< -o $@
 
 $(BUILD)/check_shifted_sphere: tests/shifted_sphere.cpp src/interface_layer.hpp $(HEADERS) src/dense.cpp | $(BUILD)
@@ -58,9 +58,11 @@ check: $(BUILD)/check_high_order_so3 $(BUILD)/check_shifted_sphere $(BUILD)/iitm
 	$(BUILD)/check_high_order_so3
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check.py
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_obj.py
+	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_joined.py
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_absorption.py
 
 check-cuda: $(BUILD)/check_shifted_sphere $(BUILD)/iitm_mesh_cuda $(BUILD)/iitm_mesh_cpu $(BUILD)/iitm_hex_cpu $(BUILD)/compact_so3 $(BUILD)/iitm_hex_cuda
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check.py --cuda
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_obj.py --cuda
+	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_joined.py --cuda
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_absorption.py --cuda

@@ -48,7 +48,40 @@ def triangulate(face, vertices):
     yield [face[j] for j in ids]
 
 
-def read_surface(path):
+def point_contact_check(v, tri, components):
+    """Accept only convex closed shells meeting at one common vertex.
+
+    Maximise every Cartesian coordinate of each pairwise convex intersection:
+    all six extrema must equal the shared vertex. This rejects material overlap,
+    edge/face contact and disconnected geometries rather than silently taking
+    an XOR of overlapping shells in the angular material integrator.
+    """
+    from scipy.optimize import linprog
+
+    ids = [set(map(int, np.unique(tri[c]))) for c in components]
+    common = set.intersection(*ids)
+    if len(common) != 1:
+        raise ValueError("point-joined shells must share exactly one common vertex")
+    contact = v[next(iter(common))]
+    inequalities = []
+    for indices, component in zip(ids, components):
+        a, b, c = v[tri[component]].transpose(1, 0, 2)
+        normals = np.cross(b-a, c-a)
+        normals /= np.linalg.norm(normals, axis=1)[:, None]
+        offsets = np.einsum('ij,ij->i', normals, a)
+        if np.max(v[sorted(indices)] @ normals.T-offsets) > TOL:
+            raise ValueError("point-joined support requires convex individual shells")
+        inequalities.append((normals, offsets))
+    for i, (a, b) in enumerate(inequalities):
+        for aa, bb in inequalities[i+1:]:
+            for direction in np.vstack((np.eye(3), -np.eye(3))):
+                result = linprog(direction, A_ub=np.vstack((a, aa)), b_ub=np.r_[b, bb],
+                                 bounds=[(None, None)]*3, method='highs')
+                if not result.success or np.linalg.norm(result.x-contact) > TOL:
+                    raise ValueError("shells intersect beyond their common point")
+
+
+def read_surface(path, point_joined=False):
     vertices, faces = [], []
     for line_no, line in enumerate(Path(path).read_text(encoding="utf-8-sig").splitlines(), 1):
         fields = line.partition("#")[0].split()
@@ -99,21 +132,37 @@ def read_surface(path):
         (i, a), (j, b) = pair
         adj[i].append((j, a == b))
         adj[j].append((i, a == b))
-    flip = {0: False}
-    todo = deque([0])
-    while todo:
-        i = todo.popleft()
-        for j, opposite in adj[i]:
-            parity = flip[i] ^ opposite
-            if j in flip and flip[j] != parity:
-                raise ValueError("nonorientable surface")
-            if j not in flip:
-                flip[j] = parity
-                todo.append(j)
-    if len(flip) != len(tri):
+    flip, components = {}, []
+    for seed in range(len(tri)):
+        if seed in flip:
+            continue
+        component = []
+        flip[seed] = False
+        todo = deque([seed])
+        while todo:
+            i = todo.popleft()
+            component.append(i)
+            for j, opposite in adj[i]:
+                parity = flip[i] ^ opposite
+                if j in flip and flip[j] != parity:
+                    raise ValueError("nonorientable surface")
+                if j not in flip:
+                    flip[j] = parity
+                    todo.append(j)
+        components.append(component)
+    if len(components) != 1 and not point_joined:
         raise ValueError("OBJ must describe one connected boundary")
     turn = [i for i in flip if flip[i]]
     tri[turn] = tri[turn, ::-1]
+    if len(components) > 1:
+        for component in components:
+            a, b, c = v[tri[component]].transpose(1, 0, 2)
+            signed_volume = np.einsum('ij,ij->i', a, np.cross(b, c)).sum()
+            if abs(signed_volume) < 1e-15:
+                raise ValueError('zero-volume shell')
+            if signed_volume < 0:
+                tri[component] = tri[component, ::-1]
+        point_contact_check(v, tri, components)
     a, b, c = v[tri].transpose(1, 0, 2)
     normals = np.cross(b - a, c - a)
     norms = np.linalg.norm(normals, axis=1)
@@ -180,8 +229,8 @@ def symmetry_group(points, edges):
     return result
 
 
-def inspect_obj(path, symmetry="auto"):
-    v, tri, corners, edges, center, radius = read_surface(path)
+def inspect_obj(path, symmetry="auto", point_joined=False):
+    v, tri, corners, edges, center, radius = read_surface(path, point_joined)
     group = symmetry_group(v[corners], edges)
     mirrors = []
     order = 1
@@ -242,6 +291,7 @@ def inspect_obj(path, symmetry="auto"):
         inversion=any(np.max(abs(op + np.eye(3))) < TOL for op in group),
         symmetry=symmetry,
         hex_aspect=aspect,
+        point_joined=point_joined,
     )
     return aligned, tri, meta
 

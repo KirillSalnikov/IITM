@@ -71,6 +71,9 @@ def accuracy_flags(parser):
                        help="maximum change of Mueller elements and backscatter LDR (default 1%%)")
     group.add_argument("--strict", action="store_true", help="require two consecutive passing refinements")
     group.add_argument("--ldr-percent", type=float, help="optionally tighten the relative backscatter LDR tolerance")
+    group.add_argument('--convergence-quantity',choices=('mueller-and-ldr','mueller'),
+                       default='mueller-and-ldr',
+                       help='stop on Mueller changes plus LDR, or retain LDR as a separate diagnostic')
     group.add_argument("--min-grid", nargs=3, type=int, metavar=("L", "NR", "NTHETA"),
                        help="lower bounds on the automatically selected initial grid")
     group.add_argument("--max-grids", type=int, help="stop with an open convergence status at this many grids")
@@ -88,7 +91,8 @@ def accuracy_options(parser, args):
         if not (1 <= l <= 256 and r > 0 and t >= 2 and t % 2 == 0):
             parser.error("--min-grid requires 1 <= L <= 256, NR > 0 and even NTHETA >= 2")
     return dict(percent=percent, ldr_percent=ldr, successive=1+int(args.strict),
-                min_grid=args.min_grid, max_grids=args.max_grids)
+                min_grid=args.min_grid, max_grids=args.max_grids,
+                convergence_quantity=getattr(args,'convergence_quantity','mueller-and-ldr'))
 
 
 def adaptive_grids(ka, options):
@@ -113,5 +117,6 @@ def adaptive_grids(ka, options):
 
 def passes(comparison, options):
     ldr = comparison["relative_LDR_180"]
-    return (ldr is not None and 100*max(comparison["max_diff_over_reference_M11"]) <= options["percent"]
-            and 100*ldr <= options["ldr_percent"])
+    matrix=100*max(comparison['max_diff_over_reference_M11'])<=options['percent']
+    return matrix and (options.get('convergence_quantity')=='mueller' or
+                      (ldr is not None and 100*ldr<=options['ldr_percent']))
