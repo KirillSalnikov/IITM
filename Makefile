@@ -54,14 +54,19 @@ $(BUILD)/check_high_order_so3: $(MSTM)/so3_recurrences.f90 $(MSTM)/so3_average.f
 	mkdir -p $(BUILD)/high-order-mods
 	gfortran -O2 -cpp -ffree-line-length-none -ffpe-trap=overflow,invalid,zero -J$(BUILD)/high-order-mods $^ -o $@
 
-check: $(BUILD)/check_high_order_so3 $(BUILD)/check_shifted_sphere $(BUILD)/iitm_mesh_cpu $(BUILD)/iitm_hex_cpu $(BUILD)/compact_so3
+$(BUILD)/check_scaled_waves: tests/scaled_waves.cpp $(HEADERS) | $(BUILD)
+	$(CXX) $(COMMON) $< -o $@
+
+check: $(BUILD)/check_scaled_waves $(BUILD)/check_high_order_so3 $(BUILD)/check_shifted_sphere $(BUILD)/iitm_mesh_cpu $(BUILD)/iitm_hex_cpu $(BUILD)/compact_so3
+	$(BUILD)/check_scaled_waves
 	$(BUILD)/check_high_order_so3
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check.py
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_obj.py
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_joined.py
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_absorption.py
 
-check-cuda: $(BUILD)/check_shifted_sphere $(BUILD)/iitm_mesh_cuda $(BUILD)/iitm_mesh_cpu $(BUILD)/iitm_hex_cpu $(BUILD)/compact_so3 $(BUILD)/iitm_hex_cuda
+check-cuda: $(BUILD)/check_scaled_waves $(BUILD)/check_shifted_sphere $(BUILD)/iitm_mesh_cuda $(BUILD)/iitm_mesh_cpu $(BUILD)/iitm_hex_cpu $(BUILD)/compact_so3 $(BUILD)/iitm_hex_cuda
+	$(BUILD)/check_scaled_waves
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check.py --cuda
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_obj.py --cuda
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_joined.py --cuda

@@ -236,14 +236,9 @@ int run_block(int argc, char **argv) try {
             T(i, i) = core_modes[ms[i].l][ms[i].pol];
     }
     auto radii = panels(nr, r0, rmax, surface.radial_cuts);
-    auto scales = [](const std::vector<Wave> &waves) {
-        std::vector<double> d(waves.size(),1.);
-        for (size_t i=0;i<waves.size();++i)
-            for (int j=0;j<2;++j) d[i]=std::max(d[i],std::abs(waves[i].h[j]));
-        return d;
-    };
-    std::vector<double> previous_scale(n,1.);
-    if (scaled && done>0 && done<nr) previous_scale=scales(modal_waves(ms,radii.x[done-1]));
+    std::vector<long double> previous_scale(n,1.);
+    if (scaled && done>0 && done<nr)
+        scaled_modal_waves(ms,radii.x[done-1],previous_scale);
     int stop=nr;
     if(const char* limit=std::getenv("IITM_MESH_STOP_AFTER"))stop=std::min(nr,std::stoi(limit));
     for (int layer = done; layer < stop; layer++) {
@@ -259,22 +254,20 @@ int run_block(int argc, char **argv) try {
             moments(surface.section(r * mu), r * std::sqrt(1 - mu * mu), L, &f[size_t(j) * (2 * L + 1)]);
         }
         const Z factor = radii.w[layer] * r * r * (epsilon - 1.) * (half ? 2. : 1.) / (2 * M_PI);
-        auto waves = modal_waves(ms, r);
+        std::vector<long double> current_scale;
+        auto waves = scaled ? scaled_modal_waves(ms,r,current_scale) : modal_waves(ms, r);
         const bool batched_gpu=gpu && std::getenv("IITM_MESH_GPU_ASSEMBLY") && std::getenv("IITM_MESH_BATCH_LAYERS");
         std::vector<double> ratios(n,1.);
         for (int i=0;i<n;++i) for (int j=0;j<2;++j)
             if (!std::isfinite(waves[i].j[j]) || !std::isfinite(waves[i].h[j].real()) || !std::isfinite(waves[i].h[j].imag()))
                 throw std::runtime_error("nonfinite radial wave at layer "+std::to_string(layer)+" l="+std::to_string(ms[i].l)+" r="+std::to_string(r));
         if (scaled) {
-            auto d=scales(waves);
-            for(int i=0;i<n;++i)ratios[i]=d[i]/previous_scale[i];
+            // The initial matrix is zero: multiplying it by an unrepresentable
+            // first-layer scale would introduce 0*infinity rather than zero.
+            if(layer>0)for(int i=0;i<n;++i)ratios[i]=double(current_scale[i]/previous_scale[i]);
             if(!batched_gpu)for (int j=0;j<n;++j) for (int i=0;i<n;++i)
                 T(i,j) = (T(i,j)*ratios[i])*ratios[j];
-            for (int i=0;i<n;++i) for (int j=0;j<2;++j) {
-                waves[i].j[j] *= d[i];
-                waves[i].h[j] /= d[i];
-            }
-            previous_scale.swap(d);
+            previous_scale.swap(current_scale);
         }
         bool on_device=false;
 #ifdef WITH_CUDA
@@ -338,7 +331,7 @@ int run_block(int argc, char **argv) try {
             if (scaled && layer+1==nr) {
                 Matrix physical=T;
                 for (int j=0;j<n;++j) for (int i=0;i<n;++i)
-                    physical(i,j)=physical(i,j)/previous_scale[i]/previous_scale[j];
+                    physical(i,j)=Z(std::complex<long double>(physical(i,j))/previous_scale[i]/previous_scale[j]);
                 out.write((char *)physical.a.data(),physical.a.size()*sizeof(Z));
             } else out.write((char *)T.a.data(), T.a.size() * sizeof(Z));
             out.close();

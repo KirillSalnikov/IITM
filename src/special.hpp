@@ -171,6 +171,59 @@ struct Wave {
     double j[2]{};
     Z h[2]{}, g[2][2]{};
 };
+// Form the scaled functions before converting to FP64. At small radii the
+// physical Hankel function can exceed DBL_MAX although its scaled value and
+// the products entering G are finite. Scaling an already overflowed double
+// cannot recover these quantities.
+inline Wave scaled_wave(int l, int pol, double x, long double &scale) {
+    using LongZ = std::complex<long double>;
+    const LongZ I(0, 1);
+    const long double r = x;
+    const long double j = std::sph_bessel(l, r), y = std::sph_neumann(l, r);
+    long double regular[2]{};
+    LongZ outgoing[2]{};
+    if (pol == 0) {
+        regular[0] = j;
+        outgoing[0] = LongZ(j, y);
+    } else {
+        regular[0] = std::sph_bessel(l - 1, r) - l*j/r;
+        outgoing[0] = LongZ(regular[0], std::sph_neumann(l - 1, r) - l*y/r);
+        const long double a = std::sqrt(static_cast<long double>(l)*(l+1))/r;
+        regular[1] = a*j;
+        outgoing[1] = a*LongZ(j, y);
+    }
+    scale = 1;
+    for (int h = 0; h <= pol; ++h)
+        scale = std::max(scale, std::abs(outgoing[h]));
+    if (!std::isfinite(scale))
+        throw std::runtime_error("scaled radial wave exceeds long-double range");
+    Wave result;
+    for (int h = 0; h <= pol; ++h) {
+        result.j[h] = double(regular[h]*scale);
+        result.h[h] = Z(outgoing[h]/scale);
+        for (int b = 0; b <= pol; ++b)
+            result.g[h][b] = Z(.5L*I*(outgoing[h]*regular[b]+regular[h]*outgoing[b]));
+    }
+    return result;
+}
+inline std::vector<Wave> scaled_modal_waves(const std::vector<Mode> &ms, double r,
+                                           std::vector<long double> &scales) {
+    std::vector<Wave> result(ms.size());
+    scales.resize(ms.size());
+    int last = -1;
+    Wave pair[2];
+    long double scale[2];
+    for (size_t i = 0; i < ms.size(); ++i) {
+        if (ms[i].l != last) {
+            last = ms[i].l;
+            for (int pol = 0; pol < 2; ++pol)
+                pair[pol] = scaled_wave(last, pol, r, scale[pol]);
+        }
+        result[i] = pair[ms[i].pol];
+        scales[i] = scale[ms[i].pol];
+    }
+    return result;
+}
 inline Wave wave(int l, int pol, double x) {
     const Z I(0, 1);
     double j = std::sph_bessel(l, x), y = std::sph_neumann(l, x);
