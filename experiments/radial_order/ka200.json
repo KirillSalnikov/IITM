@@ -1,0 +1,25 @@
+{
+  "ka": 200.0,
+  "index": 1.3116,
+  "aspect": 1.6495721976846451,
+  "wavelength": 0.532,
+  "nr": 1200,
+  "nt": 1920,
+  "stages": [
+    [
+      300,
+      120
+    ],
+    [
+      340,
+      750
+    ],
+    [
+      368,
+      1200
+    ]
+  ],
+  "radial_grid": "midpoint",
+  "contraction_order": 290,
+  "angles": 181
+}

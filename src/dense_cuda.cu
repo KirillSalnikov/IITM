@@ -414,6 +414,25 @@ struct ShellStorage {
     Buffer<F> den, rhs, vh, feedback, t, work;
     void gemm(int m, int n, int k, const F *a, const F *b, F *c, float beta) {
         F x = make_cuFloatComplex(1, 0), y = make_cuFloatComplex(beta, 0);
+        static const bool tf32 = [] {
+            const char *setting = std::getenv("IITM_CUDA_TF32_PRODUCTS");
+            return setting && std::string(setting) == "1";
+        }();
+        if (tf32) {
+            CHECK(cublasGemmEx(device().blas, CUBLAS_OP_N, CUBLAS_OP_N, m, n, k,
+                               &x, a, CUDA_C_32F, m, b, CUDA_C_32F, k, &y, c, CUDA_C_32F, m,
+                               CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT));
+            return;
+        }
+        static const bool three_products = [] {
+            const char *setting = std::getenv("IITM_CUDA_3M_PRODUCTS");
+            return setting && std::string(setting) == "1";
+        }();
+        if (three_products) {
+            CHECK(cublasCgemm3m(device().blas, CUBLAS_OP_N, CUBLAS_OP_N, m, n, k,
+                                &x, a, m, b, k, &y, c, m));
+            return;
+        }
         CHECK(cublasCgemm(device().blas, CUBLAS_OP_N, CUBLAS_OP_N, m, n, k, &x, a, m, b, k, &y, c, m));
     }
 };

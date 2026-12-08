@@ -1,5 +1,6 @@
 """Experimental staged spherical order for the fitted, lossless hexagonal-column solver."""
 import argparse
+from contextlib import contextmanager
 import fcntl
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -14,6 +15,34 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from average import average, check_native_order
+from run import acquire_gpu, gpu_processes
+
+
+@contextmanager
+def gpu_packet():
+    while True:
+        with acquire_gpu(blocking=True):
+            if not gpu_processes():
+                yield
+                return
+        time.sleep(2)
+
+
+def saved_layer(path, plan, order, sector, parity, stop):
+    if not path.exists():
+        return 0
+    with path.open("rb") as stream:
+        header = stream.readline().split()
+        layer = int(stream.readline())
+        offset = stream.tell()
+    fmt = b"IITMHEX3" if plan.get("radial_grid") == "midpoint" else b"IITMHEX2"
+    modes = sum((l-sector)//6 - (-l-1-sector)//6 for l in range(1, order+1))
+    if (len(header) != 10 or header[0] != fmt
+            or tuple(map(float, header[1:4])) != (plan["ka"], plan["index"], plan["aspect"])
+            or tuple(map(int, header[4:])) != (order, plan["nr"], plan["nt"], sector, parity, modes)
+            or not 0 <= layer <= stop or path.stat().st_size != offset + 16*modes*modes):
+        raise ValueError(f"Incompatible stage checkpoint {path}")
+    return layer
 
 
 def promote(source, target, order, step, sector):
@@ -46,7 +75,7 @@ def promote(source, target, order, step, sector):
 
 
 def run(ka, index, aspect, nr, nt, stages, output, threads, wavelength, contraction_order=None,
-        workers=1, resume=False, radial_grid="gauss", angles=181):
+        workers=1, resume=False, radial_grid="gauss", angles=181, device="cpu", tf32_products=False):
     if (not stages or stages[-1][1] != nr or min(nr,nt,threads) < 1 or nt % 2
         or any(l <= prev_l or stop <= prev_stop for (prev_l,prev_stop),(l,stop)
                in zip([(0,0)] + stages, stages))):
@@ -60,6 +89,12 @@ def run(ka, index, aspect, nr, nt, stages, output, threads, wavelength, contract
         raise ValueError("Invalid contraction order")
     if not 1 <= workers <= min(8, threads):
         raise ValueError("Workers must fit within the requested threads and eight sectors")
+    if tf32_products and device != "cuda":
+        raise ValueError("TF32 products require CUDA")
+    if device not in ("cpu", "cuda") or (device == "cuda" and workers != 1):
+        raise ValueError("CUDA uses one sector worker per card")
+    if not (ROOT / "build" / f"iitm_hex_{device}").is_file():
+        raise FileNotFoundError(f"Build iitm_hex_{device} before starting")
     if angles < 2:
         raise ValueError("At least two output angles are required")
     if radial_grid not in ("gauss", "midpoint"):
@@ -71,6 +106,10 @@ def run(ka, index, aspect, nr, nt, stages, output, threads, wavelength, contract
         output.mkdir(parents=True, exist_ok=False)
     plan = dict(ka=ka, index=index, aspect=aspect, nr=nr, nt=nt, wavelength=wavelength,
                 stages=[list(pair) for pair in stages], contraction_order=contraction_order or stages[-1][0])
+    if tf32_products:
+        plan["tf32_products"] = True
+    if device != "cpu":
+        plan["device"] = device
     if angles != 181:
         plan["angles"] = angles
     if radial_grid != "gauss":
@@ -101,23 +140,49 @@ def solve_stages(plan, output, threads, workers, resume):
     env = dict(os.environ, OPENBLAS_NUM_THREADS=str(per_worker), OMP_NUM_THREADS=str(per_worker),
                IITM_FAST_LAYERS="1", IITM_CHECKPOINT_EVERY="128", IITM_LAYER_RULE="radial")
 
+    device = plan.get("device", "cpu")
+    env["IITM_CUDA_TF32_PRODUCTS"] = "1" if plan.get("tf32_products") else "0"
+    binary = ROOT / "build" / f"iitm_hex_{device}"
+
+    def advance(command, stop, log):
+        begin = time.monotonic()
+        subprocess.run([*command, str(stop), rule], env=env, stdout=log,
+                       stderr=subprocess.STDOUT, check=True)
+        return time.monotonic() - begin
+
     def solve_sector(pair):
+        elapsed = 0.
         sector, parity = pair
         name = f"s{sector}p{parity}.bin"
         for i, (order, stop) in enumerate(stages):
             folder = stage_dirs[i]
-            if i and not (folder / name).exists():
-                promote(stage_dirs[i-1] / name, folder / name, order, stages[i-1][1], sector)
-            command = [ROOT / "build/iitm_hex_cpu", str(ka), str(index), str(aspect), str(order),
-                       str(nr), str(nt), str(sector), str(parity), "cpu", folder, str(stop), rule]
+            path = folder / name
+            if i and not path.exists():
+                promote(stage_dirs[i-1] / name, path, order, stages[i-1][1], sector)
+            saved = saved_layer(path, plan, order, sector, parity, stop)
+            if saved == stop:
+                continue
+            command = [binary, str(ka), str(index), str(aspect), str(order),
+                       str(nr), str(nt), str(sector), str(parity), device, folder]
             with (folder / f"s{sector}p{parity}.log").open("a") as log:
-                subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+                if device == "cpu":
+                    elapsed += advance(command, stop, log)
+                    continue
+                # Release the shared GPU lock at least once per 64 new layers.
+                while True:
+                    end = min(saved + 64, stop)
+                    with gpu_packet():
+                        elapsed += advance(command, end, log)
+                    if end == stop:
+                        break
+                    saved = end
+        return elapsed
 
     # Sectors 1 and 2 have no vertical-mirror split and take the longest.
     pairs = [(sector, parity) for sector in (1, 2, 0, 3) for parity in (0, 1)]
     t = time.monotonic()
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(solve_sector, pairs))
+        worker_times = list(pool.map(solve_sector, pairs))
     matrix_s = time.monotonic()-t
     theta = np.linspace(0., 180., plan.get("angles", 181))
     if contraction_order is None or contraction_order == stages[-1][0]:
@@ -130,6 +195,8 @@ def solve_stages(plan, output, threads, workers, resume):
 
     stats = dict(ka=ka,index=index,aspect=aspect,nr=nr,nt=nt,stages=stages,threads=threads,workers=workers,
                  contraction_order=contraction_order or stages[-1][0],matrix_s=matrix_s,total_s=time.monotonic()-t)
+    if device == "cuda":
+        stats.update(device=device, cuda_process_s=sum(worker_times), average_s=stats["total_s"]-matrix_s)
     stats["timing_scope"] = "resume_invocation" if resume else "complete_run"
     timing_file = "resume-timing.json" if resume else "timing.json"
     (output / timing_file).write_text(json.dumps(stats, indent=2))
@@ -149,6 +216,8 @@ def main(argv=None):
     p.add_argument("--radial-grid", choices=("gauss","midpoint"), default="gauss",
                    help="Radial nodes within each geometry panel (default: gauss)")
     p.add_argument("--angles", type=int, default=181, help="Number of scattering angles, including 0 and 180 degrees")
+    p.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="Layer solver backend; CUDA uses one worker")
+    p.add_argument("--tf32-products", action="store_true", help="Allow TF32 in CUDA layer matrix products (experimental)")
     p.add_argument("--threads",type=int,default=2)
     p.add_argument("--resume",action="store_true",help="Continue a saved run with the same physical parameters and stages")
     p.add_argument("--workers",type=int,default=1,help="Concurrent sectors sharing the thread budget")
@@ -160,7 +229,7 @@ def main(argv=None):
             raise ValueError
     except ValueError:
         p.error("--stages expects comma-separated order:layer pairs")
-    print(run(a.ka,a.index,a.aspect,a.nr,a.nt,pairs,a.output.resolve(),a.threads,a.wavelength,a.average_order,a.workers,a.resume,a.radial_grid,a.angles))
+    print(run(a.ka,a.index,a.aspect,a.nr,a.nt,pairs,a.output.resolve(),a.threads,a.wavelength,a.average_order,a.workers,a.resume,a.radial_grid,a.angles,a.device,a.tf32_products))
 
 
 if __name__ == "__main__":

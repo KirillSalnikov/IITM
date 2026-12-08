@@ -21,11 +21,11 @@ import math
 bin_dir = Path(os.environ.get('IITM_BIN_DIR',Path(__file__).resolve().parents[1] / "build"))
 
 
-def acquire_gpu():
+def acquire_gpu(*, blocking=False):
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR", tempfile.gettempdir()))
     lock = (runtime / f"iitm-{os.getuid()}-gpu.lock").open("a+")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(lock, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         lock.close()
         return None
