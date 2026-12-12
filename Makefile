@@ -35,7 +35,7 @@ $(BUILD)/compact_so3: $(MSTM)/so3_recurrences.f90 $(MSTM)/so3_average.f90 src/co
 $(BUILD)/iitm_hex_cpu: $(CORE) $(HEADERS) $(HEX_HEADERS) | $(BUILD)
 	$(CXX) $(COMMON) $(CORE) $(OPENBLAS) -o $@
 
-$(BUILD)/iitm_hex_cuda: $(CORE) $(HEADERS) $(HEX_HEADERS) src/fast_cuda.hpp $(BUILD)/dense_cuda.o | $(BUILD)
+$(BUILD)/iitm_hex_cuda: $(CORE) $(HEADERS) $(HEX_HEADERS) src/fast_cuda.hpp src/chart_host.hpp src/chart_cuda.hpp $(BUILD)/dense_cuda.o | $(BUILD)
 	$(CXX) $(COMMON) -DWITH_CUDA $(CORE) $(BUILD)/dense_cuda.o $(OPENBLAS) -lcusolver -lcublas -lcudart -ldl -o $@
 
 $(BUILD)/iitm_mesh_cpu: src/mesh.cpp src/dense.cpp $(HEADERS) | $(BUILD)
@@ -44,7 +44,7 @@ $(BUILD)/iitm_mesh_cpu: src/mesh.cpp src/dense.cpp $(HEADERS) | $(BUILD)
 $(BUILD)/iitm_mesh_cuda: src/mesh.cpp src/dense.cpp $(HEADERS) $(BUILD)/dense_cuda.o | $(BUILD)
 	$(CXX) $(COMMON) -DWITH_CUDA src/mesh.cpp src/dense.cpp $(BUILD)/dense_cuda.o $(OPENBLAS) -lcusolver -lcublas -lcudart -ldl -o $@
 
-$(BUILD)/dense_cuda.o: src/dense_cuda.cu src/fast_cuda.hpp src/dense.hpp src/mesh_cuda.hpp src/mesh_cuda_kernels.inc | $(BUILD)
+$(BUILD)/dense_cuda.o: src/dense_cuda.cu src/fast_cuda.hpp src/dense.hpp src/mesh_cuda.hpp src/mesh_cuda_kernels.inc | $(BUILD) src/chart_cuda.hpp src/chart_cuda.inc
 	$(NVCC) -O3 -Xcompiler=-fopenmp -std=c++17 -arch=$(ARCH) -c $< -o $@
 
 $(BUILD)/check_shifted_sphere: tests/shifted_sphere.cpp src/interface_layer.hpp $(HEADERS) src/dense.cpp | $(BUILD)

@@ -362,6 +362,62 @@ def check_midpoint_checkpoint(folder):
     subprocess.run([*cmd, "24", "midpoint"], env=env, stdout=subprocess.DEVNULL, check=True)
 
 
+def check_device_chart(folder):
+    """Cover fresh, resumed, promoted and FP64 handoffs for both basis types."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "experiments/radial_order"))
+    from staged_column import promote
+    from hybrid_column import card_available
+    with patch("hybrid_column.gpu_processes", side_effect=[
+            subprocess.CalledProcessError(9, "nvidia-smi"), subprocess.TimeoutExpired("nvidia-smi", 10),
+            "123", ""]):
+        assert [card_available(folder) for _ in range(4)] == [False, False, False, True]
+
+    def packet(dest, device, sector, order, end, previous=None):
+        env = dict(os.environ, IITM_FAST_LAYERS="1", IITM_CHECKPOINT_EVERY="24",
+                   OMP_NUM_THREADS="2", OPENBLAS_NUM_THREADS="1")
+        if device == "cuda":
+            env.update(IITM_CUDA_CHART="1", IITM_CHART_REQUIRED="1")
+        if previous is not None:
+            env["IITM_CHART_FROM"] = str(previous)
+        cmd = [here / f"iitm_hex_{device}", "6", "1.3116", "1.65", str(order),
+               "24", "96", str(sector), "0", device, dest, str(end), "midpoint"]
+        result = subprocess.run(cmd, env=env, text=True, capture_output=True)
+        assert not result.returncode, result.stderr
+        return result.stderr
+
+    for s in (1, 3):
+        name = f"s{s}p0.bin"
+        paths = []
+        for device in ("cpu", "cuda"):
+            low = folder / f"low-{s}-{device}"
+            high = folder / f"high-{s}-{device}"
+            high.mkdir()
+            packet(low, device, s, 14, 4)
+            log = packet(low, device, s, 14, 8)
+            if device == "cuda":
+                assert "chart continues at layer 4" in log
+            promote(low / name, high / name, 20, 8, s)
+            log = packet(high, device, s, 20, 24, low)
+            if device == "cuda":
+                assert "previous stage promoted" in log
+                assert not list(high.glob("*.chart*"))
+            paths.append(high / name)
+        cold = folder / f"cold-{s}"
+        packet(cold, "cpu", s, 20, 8)
+        log = packet(cold, "cuda", s, 20, 24)
+        assert log.count("conditioned in FP64") == (2 if s == 3 else 1)
+        reference = folder / f"reference-{s}"
+        packet(reference, "cpu", s, 20, 24)
+        def matrix(path):
+            with path.open("rb") as stream:
+                stream.readline()
+                assert int(stream.readline()) == 24
+                return np.fromfile(stream, np.complex128)
+        for ref, test in (paths, (reference / name, cold / name)):
+            value = matrix(ref)
+            assert np.linalg.norm(matrix(test) - value) < 1e-4 * np.linalg.norm(value)
+
+
 def check_cuda_angles(folder):
     for case, (aspect, sector, fitted, tiled) in enumerate((
         (.25, 0, True, False), (1.6495721976846451, 1, True, False),
@@ -398,6 +454,7 @@ if __name__ == "__main__":
         folder = Path(name)
         if sys.argv[1:] == ["--cuda"]:
             check_cuda_angles(folder)
+            check_device_chart(folder)
             print("CUDA angular recurrence, mirror, tiling and checkpoint checks passed")
             sys.exit(0)
         quadrature_support(folder)

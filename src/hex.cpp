@@ -275,6 +275,9 @@ void material_rows(const Basis &bset, const Angular &a, const std::vector<double
 
 #include "standing.hpp"
 #include "prism_normal.hpp"
+#ifdef WITH_CUDA
+#include "chart_host.hpp"
+#endif
 
 // Let V=wU and let H,J be the block-diagonal outgoing and regular waves.
 // For all incident modes together, solve for X from
@@ -558,6 +561,70 @@ int main(int argc, char **argv) try {
     // this extra allocation; larger mirror pairs use the host-backed path.
     const bool resident = !std::getenv("IITM_CUDA_HOST_MATRIX") &&
                           (!split || std::max(plus.n, minus.n) <= 4096);
+#ifdef WITH_CUDA
+    // Lossless radial layers can march in a real chart that stays on the device.
+    const char *chart_option = std::getenv("IITM_CUDA_CHART");
+    bool chart_mode = device_angles && chart_option && std::string(chart_option) == "1" &&
+                      !std::getenv("IITM_CUDA_CHART_OFF") && !face_normal && !ri.imag() &&
+                      !std::getenv("IITM_FULL_Q") && !std::getenv("IITM_COMPLEX_ACTION");
+    const bool require_chart = std::getenv("IITM_CHART_REQUIRED") && chart_mode;
+    const int chart_ortho = std::getenv("IITM_CHART_ORTHO") ? std::stoi(std::getenv("IITM_CHART_ORTHO")) : 4;
+    if (chart_ortho < 1)
+        throw std::invalid_argument("IITM_CHART_ORTHO must be positive");
+    DeviceChart charts[2];
+    charts[1].part = 1;
+    // A chart file continues the march when it belongs to this exact T checkpoint.
+    auto chart_key = [&](int part) {
+        const auto stamp = fs::exists(file) ? fs::last_write_time(file).time_since_epoch().count() : 0;
+        return "IITMCH1 " + std::to_string(part) + " " + key.str() + " " + std::to_string(done) + " " +
+               std::to_string(stamp);
+    };
+    auto chart_file = [&](int part) { return dir / (id + ".chart" + std::to_string(part)); };
+    bool restored = false;
+    if (chart_mode && done > 0 && done < std::min(nr, stop)) {
+        restored = split ? charts[0].restore(chart_file(0), chart_key(0), first) &&
+                               charts[1].restore(chart_file(1), chart_key(1), second)
+                         : charts[0].restore(chart_file(0), chart_key(0), first);
+        if (!restored)
+            charts[0].active = charts[1].active = false;
+        const char *from = std::getenv("IITM_CHART_FROM");
+        if (!restored && from) {
+            // The driver names the folder of the previous stage when it promotes a block.
+            const fs::path previous = fs::path(from) / (id + ".bin");
+            std::vector<std::string> now;
+            std::istringstream fields(key.str());
+            for (std::string token; fields >> token;)
+                now.push_back(token);
+            if (fs::exists(previous)) {
+                const long long stamp = fs::last_write_time(previous).time_since_epoch().count();
+                auto old_file = [&](int part) { return fs::path(from) / (id + ".chart" + std::to_string(part)); };
+                restored = charts[0].promote(old_file(0), now, done, stamp, first) &&
+                           (!split || charts[1].promote(old_file(1), now, done, stamp, second));
+                if (!restored)
+                    charts[0].active = charts[1].active = false;
+                std::clog << "chart of the previous stage " << (restored ? "promoted" : "not usable") << '\n';
+            }
+        }
+        if (!restored)
+            std::clog << "chart file not usable at layer " << done << '\n';
+        else
+            std::clog << "chart continues at layer " << done << '\n';
+    }
+    if (chart_mode && !restored && done < std::min(nr, stop)) {
+        // A real chart represents an energy-conserving T-matrix only.
+        const double defect = split ? std::max(lossless_defect(plus), lossless_defect(minus)) : lossless_defect(T);
+        const char *limit = std::getenv("IITM_CHART_MAX_DEFECT");
+        const double max_defect = limit ? std::stod(limit) : 1e-5;
+        std::clog << "chart start defect " << defect << '\n';
+        if (!(defect <= max_defect && std::isfinite(max_defect))) {
+            if (require_chart)
+                throw std::runtime_error("lossless chart requires a more accurate checkpoint");
+            std::clog << "chart mode needs a lossless checkpoint (defect " << defect
+                      << "); using the standard CUDA layers\n";
+            chart_mode = false;
+        }
+    }
+#endif
     for (int rad = done; rad < std::min(nr, stop); rad++) {
         auto tic = Clock::now();
         if (fitted)
@@ -595,6 +662,46 @@ int main(int argc, char **argv) try {
                 if (!std::isfinite(v.real()) || !std::isfinite(v.imag()))
                     throw std::runtime_error("nonfinite layer");
         };
+#ifdef WITH_CUDA
+        if (chart_mode) {
+            const auto f = fourier(g, radii.x[rad], theta, L);
+            int id = 0;
+            bool weights_sent = false;
+            auto march = [&](Matrix &part, Basis &b) {
+                auto &chart = charts[id];
+                if (part.n) {
+                    try {
+                        if (!chart.active)
+                            chart.start(part, b, radii.x[rad], done > 0);
+                        chart.layer(b, g, f, tab.half, radii.x[rad], radii.w[rad], !weights_sent, chart_ortho);
+                    } catch (const std::runtime_error &e) {
+                        if (require_chart || std::string(e.what()).find("chart Gram") == std::string::npos)
+                            throw;
+                        // The FP32 chart lost its basis. Run this packet again on the
+                        // standard CUDA layers from the last T checkpoint.
+                        std::clog << e.what() << "; this process continues on the standard CUDA layers\n";
+                        setenv("IITM_CUDA_CHART_OFF", "1", 1);
+                        close(lock.fd);
+                        execv("/proc/self/exe", argv);
+                        throw std::runtime_error("cannot restart on the standard CUDA layers");
+                    }
+                    weights_sent = true;
+                    if (checkpoint) {
+                        chart.finish(part, b);
+                        for (Z v : part.a)
+                            if (!std::isfinite(v.real()) || !std::isfinite(v.imag()))
+                                throw std::runtime_error("nonfinite chart checkpoint");
+                    }
+                }
+                ++id;
+            };
+            if (split) {
+                march(plus, first);
+                march(minus, second);
+            } else
+                march(T, first);
+        } else
+#endif
         if (split) {
             advance(plus, first, first_chart);
             advance(minus, second, second_chart);
@@ -613,6 +720,17 @@ int main(int argc, char **argv) try {
             if (!out)
                 throw std::runtime_error("checkpoint write failed");
             fs::rename(temp, file);
+#ifdef WITH_CUDA
+            if (chart_mode && rad + 1 == std::min(nr, stop) && rad + 1 < nr) {
+                done = rad + 1;
+                for (int part : {0, 1})
+                    if (charts[part].active)
+                        charts[part].save(chart_file(part), chart_key(part));
+            }
+            if (chart_mode && rad + 1 == nr)
+                for (int part : {0, 1})
+                    fs::remove(chart_file(part));
+#endif
             if (has_work || native_packet)
                 fs::remove(work_file);
             if (abandoned_temp)

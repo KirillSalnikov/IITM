@@ -641,3 +641,5 @@ bool cuda_shell_action(Matrix &t, const std::vector<ShellMode> &modes, int k, in
     d.download(t, matrix);
     return true;
 }
+
+#include "chart_cuda.inc"
