@@ -24,17 +24,21 @@ def average_order(source, output, order, wavelength, threads, angles=None, *, re
     output.mkdir(parents=True, exist_ok=resume_output)
     total = retained = 0.
     common = None
+    with (source / "s0p0.bin").open("rb") as stream:
+        both = stream.readline().split()[0] == b"IITMBUL3"
+    if both and order > 256:
+        raise ValueError("Dual-polarization contraction above 256 requires a separate RAM estimate")
     with tempfile.TemporaryDirectory(dir=output) as temp:
         scratch = Path(temp)
         for sector in range(4):
-            for parity in (0, 1):
+            for parity in range(1 if both else 2):
                 name = f"s{sector}p{parity}.bin"
                 path = source / name
                 with path.open("rb") as stream:
                     header = stream.readline().split()
                     completed = stream.readline()
                     offset = stream.tell()
-                if (len(header) != 10 or header[0] not in (b"IITMHEX2", b"IITMHEX3") or
+                if (len(header) != 10 or header[0] not in (b"IITMHEX2", b"IITMHEX3", b"IITMDRX3", b"IITMBUL3") or
                         (common is not None and common != header[:7]) or
                         int(completed) != int(header[5]) or
                         tuple(map(int, header[7:9])) != (sector, parity)):
@@ -48,6 +52,8 @@ def average_order(source, output, order, wavelength, threads, angles=None, *, re
                     continue
                 # Count the modes in the file's order. A degree prefix is contiguous.
                 keep = sum((l-sector)//6 - (-l-1-sector)//6 for l in range(1, order+1))
+                if both:
+                    keep *= 2
                 if keep > size:
                     raise ValueError(f"Invalid native mode count in {path}")
                 header[4], header[-1] = str(order).encode(), str(keep).encode()

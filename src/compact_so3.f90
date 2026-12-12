@@ -3,6 +3,7 @@
 #endif
 module iitm_block_input
 implicit none
+logical :: both_polarizations=.false.
 contains
 subroutine read_line(unit,line)
  integer,intent(in)::unit
@@ -43,6 +44,7 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
     if(modulo(az,6)==s)expected=expected+1
    enddo
   enddo
+  if(both_polarizations)expected=2*expected
   allocate(degree(expected),azimuth(expected),pol(expected),tile(expected,32))
   i=0
   do ell=1,order
@@ -51,15 +53,21 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
     i=i+1
     degree(i)=ell
     azimuth(i)=az
+    if(both_polarizations)then
+     pol(i)=0
+     i=i+1
+     degree(i)=ell; azimuth(i)=az; pol(i)=1
+    endif
    enddo
   enddo
-  do p=0,1
+  do p=0,merge(0,1,both_polarizations)
    write(block_name,'("s",I1,"p",I1,".bin")')s,p
    open(newunit=unit,file=trim(block_folder)//'/'//trim(block_name),access='stream', &
         form='unformatted',status='old',action='read')
    call read_line(unit,line)
    read(line,*)magic,ka,ri,aspect,saved_order,nr,ntheta,sector,parity,nm
-   if(magic/='IITMHEX1'.and.magic/='IITMHEX2'.and.magic/='IITMHEX3'.and.magic/='IITMFAC1'.and.magic/='IITMFAC2'.and.magic/='IITMPLN1') error stop 'wrong IITM block format'
+   if(both_polarizations.neqv.(magic=='IITMBUL3')) error stop 'invalid polarization layout'
+   if(magic/='IITMDRX3'.and.magic/='IITMBUL3'.and.magic/='IITMHEX1'.and.magic/='IITMHEX2'.and.magic/='IITMHEX3'.and.magic/='IITMFAC1'.and.magic/='IITMFAC2'.and.magic/='IITMPLN1') error stop 'wrong IITM block format'
    if(s==0.and.p==0)then
     first_magic=magic; physics=[ka,aspect]; first_ri=ri; grid=[nr,ntheta]
    endif
@@ -69,7 +77,7 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
    inquire(unit=unit,pos=pos,size=bytes)
    if(saved_order/=order.or.nm/=expected.or.sector/=s.or.parity/=p.or.done/=nr.or. &
       bytes-pos+1/=16_8*nm*nm)error stop 'incomplete or inconsistent block'
-   pol=modulo(degree+azimuth+p,2)
+   if(.not.both_polarizations)pol=modulo(degree+azimuth+p,2)
    do first=1,nm,32
     cols=min(32,nm-first+1)
     read(unit)tile(:,1:cols)
@@ -83,10 +91,14 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
        op=2-pol(i); ip=pol(j)
        z=tile(i,j-first+1)*phase(degree(j))
        if(mirror==1.and.pol(i)/=ip)z=-z
-       ! Horizontal parity leaves one incident polarization in this row.
+       ! For a bullet j runs through consecutive incident polarization pairs.
+       ! Both components are combined by the same thread for each row i.
        ! Write its two contributions in the MSTM incident basis.
        if(size(coeff,2)==1)then
          coeff(op,1,idx)=-z
+       else if(both_polarizations.and.ip==1)then
+         coeff(op,1,idx)=coeff(op,1,idx)+z
+         coeff(op,2,idx)=coeff(op,2,idx)-z
        else
          coeff(op,1,idx)=merge(z,-z,ip==1)
          coeff(op,2,idx)=-z
@@ -104,7 +116,7 @@ end subroutine
 end module
 program bem_so3
 use bem_mstm_average
-use iitm_block_input, only: read_blocks
+use iitm_block_input, only: read_blocks,both_polarizations
 implicit none
 logical::compact,native
 integer::n,nt,blk,j,cyclic,rows,l,m
@@ -130,7 +142,8 @@ if(cyclic<1)error stop "invalid symmetry order"
 call get_command_argument(7,arg);compact=trim(arg)=='compact'
 native=.false.
 #ifdef IITM_BLAS_SO3
-native=trim(arg)=='iitm-blocks'
+both_polarizations=trim(arg)=='iitm-c6v'
+native=trim(arg)=='iitm-blocks'.or.both_polarizations
 #endif
 if(n>256.and..not.native)error stop 'large analytic orders require native IITM blocks'
 if(native.and.cyclic/=6)error stop 'native blocks require sixfold rotation'
@@ -160,7 +173,7 @@ open(10,file=trim(file),access='stream',form='unformatted',status='old',action='
 read(10)theta
 close(10)
 if(native)then
- call coefficients(n,sm=smc,cyclic_order=cyclic,read_degree=read_blocks,input_path=block_folder,mirror_polarization=.true.)
+ call coefficients(n,sm=smc,cyclic_order=cyclic,read_degree=read_blocks,input_path=block_folder,mirror_polarization=.not.both_polarizations)
 else
  call coefficients(n,tc,smc,cyclic,compact)
 endif

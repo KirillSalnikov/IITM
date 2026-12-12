@@ -36,7 +36,11 @@ def saved_layer(path, plan, order, sector, parity, stop):
         layer = int(stream.readline())
         offset = stream.tell()
     fmt = b"IITMHEX3" if plan.get("radial_grid") == "midpoint" else b"IITMHEX2"
+    if plan.get("shape", "prism") != "prism":
+        fmt = {"bullet": b"IITMBUL3", "droxtal": b"IITMDRX3"}[plan["shape"]]
     modes = sum((l-sector)//6 - (-l-1-sector)//6 for l in range(1, order+1))
+    if fmt == b"IITMBUL3":
+        modes *= 2
     if (len(header) != 10 or header[0] != fmt
             or tuple(map(float, header[1:4])) != (plan["ka"], plan["index"], plan["aspect"])
             or tuple(map(int, header[4:])) != (order, plan["nr"], plan["nt"], sector, parity, modes)
@@ -58,6 +62,8 @@ def promote(source, target, order, step, sector):
     # Native ordering is by degree first, so every retained mode keeps its index.
     extra = sum(1 for l in range(old_order + 1, order + 1) for m in range(-l, l + 1)
                 if m % 6 == sector)
+    if header[0] == b"IITMBUL3":
+        extra *= 2
     header[4], header[-1] = str(order).encode(), str(n + extra).encode()
     temporary = target.with_suffix(".tmp")
     with temporary.open("wb") as stream:

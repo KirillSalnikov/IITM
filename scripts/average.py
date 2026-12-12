@@ -16,8 +16,10 @@ def blocks(folder):
         yield from mesh_blocks(folder, json.loads((folder/"mesh.json").read_text()))
         return
     seen = None
+    with (folder / "s0p0.bin").open("rb") as stream:
+        both = stream.readline().split()[0] == b"IITMBUL3"
     for s in range(4):
-        for p in range(2):
+        for p in range(1 if both else 2):
             path = folder / f"s{s}p{p}.bin"
             with path.open("rb") as f:
                 h = f.readline().decode().strip().split()
@@ -26,7 +28,7 @@ def blocks(folder):
             magic, ka, index, aspect, L, nr, nt, sector, parity, n = h
             L, nr, n = map(int, (L, nr, n))
             if (
-                magic not in ("IITMHEX1", "IITMHEX2", "IITMHEX3", "IITMFAC1", "IITMFAC2")
+                magic not in ("IITMHEX1", "IITMHEX2", "IITMHEX3", "IITMDRX3", "IITMBUL3", "IITMFAC1", "IITMFAC2")
                 or (int(sector), int(parity), done) != (s, p, nr)
                 or (seen and seen != h[:7])
             ):
@@ -34,10 +36,11 @@ def blocks(folder):
             seen = h[:7]
             ms = np.array(
                 [
-                    (l, m, (l + m + p) % 2)
+                    (l, m, pol)
                     for l in range(1, L + 1)
                     for m in range(-l, l + 1)
                     if m % 6 == s
+                    for pol in ((0, 1) if both else ((l+m+p)%2,))
                 ],
                 int,
             ).reshape(-1, 3)
@@ -93,6 +96,11 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
         info = json.loads((folder/"mesh.json").read_text()) if (folder/"mesh.json").exists() else None
         cyclic = info["shape"]["cyclic"] if info else 6
         native = info is None and supports_native_blocks(binary)
+        layout = "iitm-blocks" if native else "compact"
+        if native:
+            with (folder / "s0p0.bin").open("rb") as f:
+                if f.readline().split()[0] == b"IITMBUL3":
+                    layout = "iitm-c6v"
         absorbing = False
         if diagnostics is not None:
             if info:
@@ -166,7 +174,7 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
                 tmp / "theta.bin",
                 tmp / "mueller.bin",
                 str(cyclic),
-                "iitm-blocks" if native else "compact",
+                layout,
             ],
             env=env,
             check=True,

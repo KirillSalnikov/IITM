@@ -20,7 +20,7 @@ COMMON = $(CXXFLAGS) -std=c++17 -fopenmp $(BLAS_CPPFLAGS)
 BUILD = build
 MSTM = third_party/mstm
 HEADERS = src/material.hpp src/dense_layer.hpp src/special.hpp src/standing.hpp src/dense.hpp
-HEX_HEADERS = src/grouped_material.hpp src/prism_normal.hpp src/interface_layer.hpp
+HEX_HEADERS = src/hex_profile.hpp src/grouped_material.hpp src/prism_normal.hpp src/interface_layer.hpp
 CORE = src/hex.cpp src/dense.cpp
 
 .PHONY: all check check-cuda

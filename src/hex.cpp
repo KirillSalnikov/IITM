@@ -16,11 +16,16 @@
 #include <unistd.h>
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
+#include "hex_profile.hpp"
 struct Geometry {
     double side, apothem, halfheight, index;
     double kappa = 0.;
     bool face_normal = false;
     int polar_nodes = 0;
+    HexProfile profile;
+    double radius(double z) const {
+        return profile.knots.empty() ? (std::abs(z)<=halfheight ? side : 0.) : profile.side(z);
+    }
 };
 // A panel always starts from the same Gauss rule on [0,1] for its node count.
 const Grid &unit_panel(int nodes) {
@@ -97,13 +102,16 @@ Grid polar_grid(const Geometry &g, double r, int nt) {
     for (double d : {g.side, g.apothem})
         if (d < r)
             cuts.push_back(-std::sqrt(std::max(0., 1 - d * d / (r * r))));
-    auto half = g.face_normal ? normal_polar_panels(nt / 2, cuts) : panels(nt / 2, cuts, true);
+    if (!g.profile.knots.empty())
+        cuts = g.profile.polar_cuts(r);
+    const int nodes = g.profile.asymmetric ? nt : nt/2;
+    auto half = g.face_normal ? normal_polar_panels(nt / 2, cuts) : panels(nodes, cuts, true);
     // Keep the original panel abscissae and weights. Outside the prism all
     // material Fourier coefficients vanish, for every pair of modes.
     size_t kept = 0;
     for (size_t j = 0; j < half.x.size(); ++j) {
         const double x = half.x[j];
-        if (std::abs(r * x) <= g.halfheight && r * std::sqrt(1 - x * x) < g.side) {
+        if (r * std::sqrt(1 - x * x) < g.radius(r*x)) {
             half.x[kept] = x;
             half.w[kept] = half.w[j];
             ++kept;
@@ -114,6 +122,10 @@ Grid polar_grid(const Geometry &g, double r, int nt) {
         kept = 1;
     half.x.resize(kept);
     half.w.resize(kept);
+    // The existing Fourier integrator doubles the first half. For a
+    // bullet that half already covers [-1,1], so undo the factor of two.
+    if (g.profile.asymmetric)
+        for (auto &w : half.w) w *= .5;
     for (int j = int(kept) - 1; j >= 0; j--) {
         half.x.push_back(-half.x[j]);
         half.w.push_back(half.w[j]);
@@ -126,11 +138,13 @@ std::vector<double> fourier(const Geometry &g, double r, const Grid &grid, int L
     std::vector<double> f(size_t(1 + 2 * L / 6) * half);
     for (int t = 0; t < half; t++) {
         double z = r * grid.x[t], rho = r * std::sqrt(1 - grid.x[t] * grid.x[t]), arc = 0;
-        if (std::abs(z) <= g.halfheight && rho < g.side)
-            arc = rho <= g.apothem ? M_PI / 6 : M_PI / 6 - std::acos(g.apothem / rho);
+        const double side = g.radius(z);
+        const double flat = g.profile.knots.empty() ? g.apothem : HexProfile::c * side;
+        if (rho < side)
+            arc = rho <= flat ? M_PI / 6 : M_PI / 6 - std::acos(flat / rho);
         f[t] = grid.w[t] * 2 * arc;
         // A complete circle has only the azimuthally constant harmonic.
-        if (arc > 0 && rho > g.apothem)
+        if (arc > 0 && rho > flat)
             for (int q = 6; q <= 2 * L; q += 6)
                 f[size_t(q / 6) * half + t] = grid.w[t] * 2 * std::sin(q * arc) / q;
     }
@@ -142,10 +156,11 @@ struct Basis {
     std::vector<Mode> ms;
     std::vector<int> original, mirror;
     int eigen;
+    int polarizations = 1;
     Matrix contact{0};  // Per-basis projected face-normal contact term.
 };
-Basis basis(const std::vector<Mode> &all, int eigen) {
-    Basis out{{}, {}, {}, eigen};
+Basis basis(const std::vector<Mode> &all, int eigen, int stride=1) {
+    Basis out{{}, {}, {}, eigen, stride};
     int offset = 0;
     for (int i = 0; i < int(all.size()); i++) {
         Mode v = all[i];
@@ -153,7 +168,7 @@ Basis basis(const std::vector<Mode> &all, int eigen) {
             continue;
         out.original.push_back(i);
         // Within each degree, consecutive m in this sector are six apart.
-        out.mirror.push_back(eigen ? i - 2 * v.m / 6 : i);
+        out.mirror.push_back(eigen ? i - stride * (2 * v.m / 6) : i);
         v.offset = offset;
         offset += v.components();
         out.ms.push_back(v);
@@ -462,7 +477,7 @@ int main(int argc, char **argv) try {
     int L = std::stoi(argv[4]), nr = std::stoi(argv[5]), nt = std::stoi(argv[6]);
     int sector = std::stoi(argv[7]), parity = std::stoi(argv[8]), stop = std::stoi(argv[11]);
     std::string backend = argv[9];
-    if (!(ka > 0 && aspect > 0 && std::isfinite(ka + aspect)) || L < 1 || L > 368 || nr < 1 ||
+    if (!(ka > 0 && aspect > 0 && std::isfinite(ka + aspect)) || L < 1 || L > 384 || nr < 1 ||
         nt < 2 || nt % 2 || sector < 0 || sector > 5 || parity < 0 || parity > 1 ||
         (backend != "cpu" && backend != "cuda") || stop < 1)
         throw std::runtime_error("invalid parameters");
@@ -482,20 +497,48 @@ int main(int argc, char **argv) try {
         throw std::invalid_argument("midpoint radial panels require a lossless radial column");
     if (fitted && !midpoint && std::string(argv[12]) != "fitted")
         throw std::runtime_error("unknown quadrature");
-    auto ms = modes(L, sector, parity);
+    const char *selected_shape = std::getenv("IITM_HEX_SHAPE");
+    const std::string shape = selected_shape ? selected_shape : "prism";
+    const bool bullet = shape == "bullet";
+    if (shape != "prism" && !midpoint)
+        throw std::invalid_argument("hexagonal profiles require midpoint panels");
+    if (bullet && (parity != 0 || aspect < 1./std::sqrt(3.)))
+        throw std::invalid_argument("bullet needs parity slot 0 and body height >= half the diameter");
+    auto unique = modes(L, sector, parity);
+    auto ms = unique;
+    if (bullet) {
+        ms.clear();
+        int offset=0;
+        for (auto v : unique)
+            for (int pol : {0,1}) {
+                ms.push_back({v.l, v.m, pol, offset});
+                offset += 1+pol;
+            }
+    }
     int n = int(ms.size());
     fs::path dir = argv[10];
     fs::create_directories(dir);
     const std::string id = "s" + std::to_string(sector) + "p" + std::to_string(parity);
     FileLock lock(dir / (id + ".lock"));
     std::ostringstream key;
-    key << std::setprecision(17) << (face_normal ? "IITMFAC" : "IITMHEX") << (midpoint ? "3 " : (fitted ? "2 " : "1 ")) << ka << ' ' << index_token(ri) << ' ' << aspect
+    key << std::setprecision(17) << (bullet ? "IITMBUL" : shape=="droxtal" ? "IITMDRX" : face_normal ? "IITMFAC" : "IITMHEX") << (midpoint ? "3 " : (fitted ? "2 " : "1 ")) << ka << ' ' << index_token(ri) << ' ' << aspect
         << ' ' << L << ' ' << nr << ' ' << nt << ' ' << sector << ' ' << parity << ' ' << n;
     double flat = ka * std::cbrt(4 * M_PI / (3 * (std::sqrt(3.) / 2) * aspect));
     Geometry g{flat / std::sqrt(3.), flat / 2, flat * aspect / 2, ri.real(), ri.imag(), face_normal, nt};
     double rmin = std::min(g.halfheight, g.apothem);
     Grid radii, theta;
-    if (fitted) {
+    if (shape!="prism") {
+        g.profile.init(shape,ka,aspect);
+        rmin = g.profile.core;
+        std::vector<double> cuts{rmin,g.profile.outer};
+        for (double r : g.profile.radial)
+            if (r > rmin && r < g.profile.outer) cuts.push_back(r);
+        std::sort(cuts.begin(), cuts.end());
+        cuts.erase(std::unique(cuts.begin(), cuts.end(), [ka](double a,double b){
+            return std::abs(a-b) < 1e-13*ka;
+        }),cuts.end());
+        radii = panels(nr,cuts,false,true);
+    } else if (fitted) {
         double hi = std::hypot(g.side, g.halfheight);
         std::vector<double> cuts{rmin, hi};
         for (double r : {g.side, g.halfheight, std::hypot(g.apothem, g.halfheight)})
@@ -533,7 +576,7 @@ int main(int argc, char **argv) try {
             T(i, i) = core[ms[i].l][ms[i].pol];
     }
     bool split = (sector == 0 || sector == 3) && !std::getenv("IITM_FULL_SECTORS");
-    auto first = basis(ms, split ? 1 : 0), second = split ? basis(ms, -1) : Basis{};
+    auto first = basis(ms, split ? 1 : 0, bullet ? 2 : 1), second = split ? basis(ms, -1, bullet ? 2 : 1) : Basis{};
     Matrix plus(split ? project(T, first) : Matrix(0)), minus(split ? project(T, second) : Matrix(0));
     if (split)
         std::vector<Z>().swap(T.a);
@@ -567,7 +610,9 @@ int main(int argc, char **argv) try {
     bool chart_mode = device_angles && chart_option && std::string(chart_option) == "1" &&
                       !std::getenv("IITM_CUDA_CHART_OFF") && !face_normal && !ri.imag() &&
                       !std::getenv("IITM_FULL_Q") && !std::getenv("IITM_COMPLEX_ACTION");
-    const bool require_chart = std::getenv("IITM_CHART_REQUIRED") && chart_mode;
+    if (bullet && backend=="cuda" && !chart_mode)
+        throw std::invalid_argument("CUDA bullet requires fast chart layers");
+    const bool require_chart = bullet || (std::getenv("IITM_CHART_REQUIRED") && chart_mode);
     const int chart_ortho = std::getenv("IITM_CHART_ORTHO") ? std::stoi(std::getenv("IITM_CHART_ORTHO")) : 4;
     if (chart_ortho < 1)
         throw std::invalid_argument("IITM_CHART_ORTHO must be positive");
@@ -633,11 +678,21 @@ int main(int argc, char **argv) try {
         if (device_angles) {
             tab.half = int(theta.x.size()) / 2;
             if (fitted || rad == done)
-                cuda_prepare_angular(theta.x, L, sector, n, rad == done);
+                cuda_prepare_angular(theta.x, L, sector, int(unique.size()), rad == done);
         } else
 #endif
-        if (fitted)
-            tab = angular(ms, theta);
+        if (fitted) {
+            tab = angular(unique, theta);
+            if (bullet) {
+                for (auto *values : {&tab.pi, &tab.tau, &tab.d}) {
+                    auto source = std::move(*values);
+                    values->resize(2*source.size());
+                    for (int i=0; i<n; ++i)
+                        std::copy_n(source.data()+size_t(i/2)*tab.half, tab.half,
+                                    values->data()+size_t(i)*tab.half);
+                }
+            }
+        }
         const bool checkpoint = (rad + 1) % checkpoint_every == 0 || rad + 1 == std::min(nr, stop);
         const bool save_work = native_packet && checkpoint && rad + 1 < std::min(nr, stop);
         auto advance = [&](Matrix &part, Basis &b, StandingBlock &chart) {

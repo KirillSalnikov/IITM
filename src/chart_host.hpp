@@ -66,8 +66,8 @@ struct DeviceChart {
             const double s = scale[i];
             o.m = v.m;
             o.pol = v.pol;
-            o.index = b.original[i];
-            o.mirror = b.mirror[i];
+            o.index = b.original[i] / b.polarizations;
+            o.mirror = b.mirror[i] / b.polarizations;
             o.jt = float(w.j[0] * s);
             o.yt = float(w.h[0].imag() / s);
             o.jr = v.pol ? float(w.j[1] * s) : 0.f;

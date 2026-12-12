@@ -39,8 +39,14 @@ def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cu
           cpu_finish=(), packet_check=None):
     stages = plan["stages"]
     nr, nt = plan["nr"], plan["nt"]
+    shape = plan.get("shape", "prism")
+    if shape not in ("prism", "droxtal", "bullet"):
+        raise ValueError("Unknown hexagonal profile")
+    both = shape == "bullet"
+    if both and not (cpu_only or (cuda_chart and not cpu_finish)):
+        raise ValueError("Bullet requires --cpu-only or --cuda-chart without --cpu-finish")
     order_avg = plan["contraction_order"]
-    if (not stages or stages[-1][1] != nr or nt <= 0 or nt % 2
+    if (not stages or stages[-1][0]>384 or (both and order_avg>256) or stages[-1][1] != nr or nt <= 0 or nt % 2
             or any(l <= prev_l or stop <= prev_stop
                    for (l, stop), (prev_l, prev_stop) in zip(stages, [[0, 0]] + stages))
             or plan["radial_grid"] != "midpoint" or plan["angles"] < 2
@@ -72,7 +78,7 @@ def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cu
             promote(folders[idx - 1] / path.name, path, order, done, s)
         end = min(stop, done + (packet if device == "cuda" else 32))
         threads = str(cpu_threads if device == "cpu" else host_threads)
-        env = dict(os.environ, IITM_FAST_LAYERS="1", IITM_LAYER_RULE="radial",
+        env = dict(os.environ, IITM_HEX_SHAPE=shape, IITM_FAST_LAYERS="1", IITM_LAYER_RULE="radial",
                    IITM_CHECKPOINT_EVERY="16", IITM_CUDA_3M_PRODUCTS="1",
                    IITM_CUDA_TF32_PRODUCTS="0", OMP_WAIT_POLICY="PASSIVE",
                    OPENBLAS_NUM_THREADS=threads, OMP_NUM_THREADS=threads)
@@ -116,6 +122,8 @@ def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cu
         pairs = SECTORS if cpu_only or device == "cuda" else [pair for pair in SECTORS if pair[0] in (3, 0)]
         if cuda_chart:
             pairs = [(s, p) for s, p in pairs if (f"s{s}p{p}" in cpu_finish) == (device == "cpu")]
+        if both:
+            pairs = [(s,p) for s,p in pairs if p == 0]
         while not cancelled.is_set():
             busy = False
             for s, p in pairs:
@@ -160,14 +168,14 @@ def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cu
             cancelled.set()
 
     ram = available_ram()
-    while ram and ram < so3_ram(order_avg, True, True):
+    while ram and ram < so3_ram(order_avg, True, not both):
         write(output / "average.json", dict(phase="waiting_for_RAM"))
         time.sleep(20)
         ram = available_ram()
     angles = np.linspace(0, 180, plan["angles"])
     report = average_order(folders[-1], output / f"average-L{order_avg}", order_avg,
                            plan["wavelength"], average_threads, angles, resume_output=True)
-    write(output / "complete.json", dict(report, physical_convergence="not independently established"))
+    write(output / "complete.json", dict(report, shape=shape, physical_convergence="not independently established"))
 
 
 def main():
