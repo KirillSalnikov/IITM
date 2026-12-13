@@ -43,17 +43,22 @@ const Grid &unit_panel(int nodes) {
 }
 // Composite quadrature. Put interfaces on panel boundaries and smooth the polar
 // endpoints where the arc on a sphere first meets a vertex or face of the solid.
-Grid panels(int count, std::vector<double> cuts, bool smooth, bool midpoint = false) {
+Grid panels(int count, std::vector<double> cuts, bool smooth, bool midpoint = false,
+            const std::vector<double> &allocation = {}, int subdivision = 1) {
     std::sort(cuts.begin(), cuts.end());
     cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
     int n = int(cuts.size()) - 1;
     if (n < 1 || count < 2 * n)
         throw std::runtime_error("too few quadrature nodes for panels");
+    // Node counts can stay fixed while the physical panel boundaries move.
+    const auto &weights = allocation.empty() ? cuts : allocation;
+    if (weights.size() != cuts.size())
+        throw std::runtime_error("unexpected topology of a frozen polar panel");
     int remaining = count - 2 * n, assigned = 0;
     Grid g;
     for (int j = 0; j < n; j++) {
-        int cumulative = std::lround(remaining * (cuts[j + 1] - cuts.front()) / (cuts.back() - cuts.front()));
-        int nodes = 2 + cumulative - assigned;
+        int cumulative = std::lround(remaining * (weights[j + 1] - weights.front()) / (weights.back() - weights.front()));
+        int nodes = subdivision * (2 + cumulative - assigned);
         assigned = cumulative;
         double width = cuts[j + 1] - cuts[j];
         if (midpoint) {
@@ -92,7 +97,7 @@ Grid normal_polar_panels(int count, std::vector<double> cuts) {
     }
     return grid;
 }
-Grid polar_grid(const Geometry &g, double r, int nt) {
+std::vector<double> polar_cuts(const Geometry &g, double r) {
     std::vector<double> cuts{-1., 0.};
     if (g.face_normal)
         for (double d : {g.side, g.apothem})
@@ -104,8 +109,51 @@ Grid polar_grid(const Geometry &g, double r, int nt) {
             cuts.push_back(-std::sqrt(std::max(0., 1 - d * d / (r * r))));
     if (!g.profile.knots.empty())
         cuts = g.profile.polar_cuts(r);
+    return cuts;
+}
+
+// Adapted from bigflyy/IITM 4f17c38. The maximum width avoids starving a
+// narrow panel at either end. Compute each allocation once per radial panel.
+struct FrozenPolar {
+    std::vector<double> radii;
+    std::vector<std::vector<double>> allocations;
+
+    void prepare(const Geometry &g, std::vector<double> boundaries) {
+        std::sort(boundaries.begin(), boundaries.end());
+        boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
+        radii = std::move(boundaries);
+        for (size_t j = 1; j < radii.size(); ++j) {
+            std::vector<double> widest;
+            constexpr int samples = 64;
+            for (int k = 0; k < samples; ++k) {
+                double r = radii[j-1] + (radii[j] - radii[j-1]) * (k + .5) / samples;
+                auto c = polar_cuts(g, r);
+                std::sort(c.begin(), c.end());
+                c.erase(std::unique(c.begin(), c.end()), c.end());
+                if (widest.empty())
+                    widest.resize(c.size() - 1);
+                if (widest.size() + 1 != c.size())
+                    throw std::runtime_error("polar topology changes inside a radial panel");
+                for (size_t i = 0; i < widest.size(); ++i)
+                    widest[i] = std::max(widest[i], c[i+1] - c[i]);
+            }
+            std::vector<double> cumulative{0.};
+            for (double width : widest)
+                cumulative.push_back(cumulative.back() + width);
+            allocations.push_back(std::move(cumulative));
+        }
+    }
+
+    const std::vector<double> &at(double r) const {
+        return allocations.at(std::upper_bound(radii.begin(), radii.end(), r) - radii.begin() - 1);
+    }
+};
+
+Grid polar_grid(const Geometry &g, double r, int nt, const FrozenPolar &frozen) {
+    auto cuts = polar_cuts(g, r);
     const int nodes = g.profile.asymmetric ? nt : nt/2;
-    auto half = g.face_normal ? normal_polar_panels(nt / 2, cuts) : panels(nodes, cuts, true);
+    auto half = g.face_normal ? normal_polar_panels(nt / 2, cuts) :
+                frozen.radii.empty() ? panels(nodes, cuts, true) : panels(nodes, cuts, true, false, frozen.at(r));
     // Keep the original panel abscissae and weights. Outside the prism all
     // material Fourier coefficients vanish, for every pair of modes.
     size_t kept = 0;
@@ -179,31 +227,78 @@ inline double column_phase(const Basis &b, int j) { return b.eigen * (b.ms[j].po
 inline double pair_norm(const Basis &b, int i, int j) {
     return b.eigen && ((b.ms[i].m == 0) != (b.ms[j].m == 0)) ? std::sqrt(2.) : 1.;
 }
-Matrix project(const Matrix &full, const Basis &b) {
-    Matrix part(b.ms.size());
-    for (int j = 0; j < part.n; j++)
-        for (int i = 0; i < part.n; i++) {
-            int r = b.original[i], c = b.original[j];
-            Z v = full(r, c);
-            if (b.ms[i].m && b.ms[j].m)
-                v += column_phase(b, j) * full(r, b.mirror[j]);
-            part(i, j) = pair_norm(b, i, j) * v;
-        }
-    return part;
+// A mode and its mirror have the same degree. Keep whole degrees in a
+// stripe so projection and expansion never need a second full T-matrix.
+template<class Transfer>
+void mirror_stripes(const std::vector<Mode> &ms, Transfer transfer) {
+    const int n = int(ms.size());
+    Matrix stripe(n, 0);
+    for (int begin = 0, end; begin < n; begin = end) {
+        end = std::min(n, begin + 64);
+        while (end < n && ms[end - 1].l == ms[end].l)
+            ++end;
+        stripe.a.resize(size_t(end - begin) * n);
+        transfer(stripe, begin, end);
+    }
 }
-void expand(Matrix &full, const Matrix &part, const Basis &b) {
-    for (int j = 0; j < part.n; j++)
-        for (int i = 0; i < part.n; i++) {
-            int r = b.original[i], c = b.original[j], rr = b.mirror[i], cc = b.mirror[j];
-            Z v = part(i, j) * ((r == rr) ? 1. : std::sqrt(.5)) * ((c == cc) ? 1. : std::sqrt(.5));
-            full(r, c) += v;
-            if (r != rr)
-                full(rr, c) += column_phase(b, i) * v;
-            if (c != cc)
-                full(r, cc) += column_phase(b, j) * v;
-            if (r != rr && c != cc)
-                full(rr, cc) += column_phase(b, i) * column_phase(b, j) * v;
-        }
+void read_mirror(std::istream &in, const std::vector<Mode> &ms, Matrix &plus, const Basis &first,
+                 Matrix &minus, const Basis &second) {
+    plus.a.resize(size_t(plus.n) * plus.n);
+    minus.a.resize(size_t(minus.n) * minus.n);
+    mirror_stripes(ms, [&](Matrix &stripe, int begin, int end) {
+        if (!in.read(reinterpret_cast<char *>(stripe.a.data()), stripe.a.size() * sizeof(Z)))
+            throw std::runtime_error("incomplete mirror checkpoint");
+        auto project = [&](Matrix &part, const Basis &b) {
+            const auto &cols = b.original;
+            const int lo = std::lower_bound(cols.begin(), cols.end(), begin) - cols.begin();
+            const int hi = std::lower_bound(cols.begin(), cols.end(), end) - cols.begin();
+#pragma omp parallel for schedule(static) if (part.n >= 1024)
+            for (int j = lo; j < hi; ++j) {
+                const int c = cols[j] - begin, cc = b.mirror[j] - begin;
+                for (int i = 0; i < part.n; ++i) {
+                    const int r = cols[i];
+                    Z v = stripe(r, c);
+                    if (b.ms[i].m && b.ms[j].m)
+                        v += column_phase(b, j) * stripe(r, cc);
+                    part(i, j) = pair_norm(b, i, j) * v;
+                }
+            }
+        };
+        project(plus, first);
+        project(minus, second);
+    });
+}
+void write_mirror(std::ostream &out, const std::vector<Mode> &ms, const Matrix &plus, const Basis &first,
+                  const Matrix &minus, const Basis &second) {
+    mirror_stripes(ms, [&](Matrix &stripe, int begin, int end) {
+        std::fill(stripe.a.begin(), stripe.a.end(), Z());
+        auto expand = [&](const Matrix &part, const Basis &b) {
+            const auto &cols = b.original;
+            const int lo = std::lower_bound(cols.begin(), cols.end(), begin) - cols.begin();
+            const int hi = std::lower_bound(cols.begin(), cols.end(), end) - cols.begin();
+            // The column pairs within one eigenbasis are disjoint. The two
+            // eigenbases must accumulate in order, just as in the dense write.
+#pragma omp parallel for schedule(static) if (part.n >= 1024)
+            for (int j = lo; j < hi; ++j) {
+                const int c = cols[j] - begin, cc = b.mirror[j] - begin;
+                for (int i = 0; i < part.n; ++i) {
+                    const int r = cols[i], rr = b.mirror[i];
+                    const Z v = part(i, j) * ((r == rr) ? 1. : std::sqrt(.5)) * ((c == cc) ? 1. : std::sqrt(.5));
+                    stripe(r, c) += v;
+                    if (r != rr)
+                        stripe(rr, c) += column_phase(b, i) * v;
+                    if (c != cc)
+                        stripe(r, cc) += column_phase(b, j) * v;
+                    if (r != rr && c != cc)
+                        stripe(rr, cc) += column_phase(b, i) * column_phase(b, j) * v;
+                }
+            }
+        };
+        expand(plus, first);
+        expand(minus, second);
+        if (!out.write(reinterpret_cast<const char *>(stripe.a.data()), stripe.a.size() * sizeof(Z)))
+            throw std::runtime_error("mirror checkpoint write failed");
+    });
 }
 std::pair<int, int> harmonic_support(const std::vector<double> &f, int nt) {
     int begin_harmonic = 0, end_harmonic = nt;
@@ -448,6 +543,7 @@ int restore_standing(const fs::path &path, const std::string &key, int base, int
         fs::file_size(path) != size_t(in.tellg()) + sizeof(double) * size_t(n) * (1 + 2 * size_t(cols)))
         throw std::runtime_error("incomplete standing checkpoint " + path.string());
     std::vector<Z>().swap(t.a);
+    chart.marched = layer - base;
     chart.scale.resize(n);
     chart.regular = RealArray(n, cols);
     chart.irregular = RealArray(n, cols);
@@ -500,6 +596,15 @@ int main(int argc, char **argv) try {
     const char *selected_shape = std::getenv("IITM_HEX_SHAPE");
     const std::string shape = selected_shape ? selected_shape : "prism";
     const bool bullet = shape == "bullet";
+    const char *polar_setting = std::getenv("IITM_POLAR_FROZEN");
+    const bool frozen = polar_setting && std::string(polar_setting) == "1";
+    if (frozen && (shape != "prism" || !midpoint || aspect < 1.))
+        throw std::invalid_argument("frozen polar counts require a lossless midpoint prism with aspect >= 1");
+    const char *nested_setting = std::getenv("IITM_RADIAL_NESTED");
+    const bool nested = nested_setting && std::string(nested_setting) == "1";
+    if (nested && (!frozen || nr < 24))
+        throw std::invalid_argument("nested radial panels require frozen polar counts and at least 24 layers");
+    FrozenPolar allocation;
     if (shape != "prism" && !midpoint)
         throw std::invalid_argument("hexagonal profiles require midpoint panels");
     if (bullet && (parity != 0 || aspect < 1./std::sqrt(3.)))
@@ -521,7 +626,7 @@ int main(int argc, char **argv) try {
     const std::string id = "s" + std::to_string(sector) + "p" + std::to_string(parity);
     FileLock lock(dir / (id + ".lock"));
     std::ostringstream key;
-    key << std::setprecision(17) << (bullet ? "IITMBUL" : shape=="droxtal" ? "IITMDRX" : face_normal ? "IITMFAC" : "IITMHEX") << (midpoint ? "3 " : (fitted ? "2 " : "1 ")) << ka << ' ' << index_token(ri) << ' ' << aspect
+    key << std::setprecision(17) << (bullet ? "IITMBUL" : shape=="droxtal" ? "IITMDRX" : face_normal ? "IITMFAC" : "IITMHEX") << (nested ? "5 " : frozen ? "4 " : midpoint ? "3 " : fitted ? "2 " : "1 ") << ka << ' ' << index_token(ri) << ' ' << aspect
         << ' ' << L << ' ' << nr << ' ' << nt << ' ' << sector << ' ' << parity << ' ' << n;
     double flat = ka * std::cbrt(4 * M_PI / (3 * (std::sqrt(3.) / 2) * aspect));
     Geometry g{flat / std::sqrt(3.), flat / 2, flat * aspect / 2, ri.real(), ri.imag(), face_normal, nt};
@@ -544,7 +649,15 @@ int main(int argc, char **argv) try {
         for (double r : {g.side, g.halfheight, std::hypot(g.apothem, g.halfheight)})
             if (r > rmin && r < hi)
                 cuts.push_back(r);
-        radii = panels(nr, cuts, false, midpoint);
+        // Round the allocation once on the coarsest grid. Every subsequent
+        // doubling then halves the step on EACH interval, including short ones.
+        int base = nr;
+        if (nested)
+            while (base % 2 == 0 && base / 2 >= 24)
+                base /= 2;
+        radii = panels(base, cuts, false, midpoint, {}, nr / base);
+        if (frozen)
+            allocation.prepare(g, cuts);
     } else {
         radii = gauss(nr, rmin, std::hypot(g.side, g.halfheight));
         theta = gauss(nt, -1, 1);
@@ -555,31 +668,23 @@ int main(int argc, char **argv) try {
                     !std::getenv("IITM_CUDA_REFERENCE") && !std::getenv("IITM_HOST_ANGLES");
 #endif
     Angular tab = fitted || device_angles ? Angular{} : angular(ms, theta);
-    Matrix T(n);
     int done = 0;
     fs::path file = dir / (id + ".bin"), temp = dir / (id + ".tmp");
+    // Validate the portable checkpoint first, but delay the large allocation.
+    // A compatible native CPU/GPU snapshot already contains the evolving basis.
+    std::ifstream input;
     if (fs::exists(file)) {
-        std::ifstream in(file, std::ios::binary);
-        std::string header, s;
-        std::getline(in, header);
-        std::getline(in, s);
-        done = std::stoi(s);
-        if (header != key.str() || done < 0 || done > nr ||
-            !in.read(reinterpret_cast<char *>(T.a.data()), T.a.size() * sizeof(Z)) || in.peek() != EOF)
+        input.open(file, std::ios::binary);
+        std::string header, line;
+        if (!std::getline(input, header) || header != key.str() || !std::getline(input, line) ||
+            !(std::istringstream(line) >> done) || done < 0 || done > nr || line != std::to_string(done) ||
+            fs::file_size(file) != size_t(input.tellg()) + size_t(n) * n * sizeof(Z))
             throw std::runtime_error("incompatible or incomplete checkpoint " + file.string());
-    } else {
-        std::vector<std::array<Z, 2>> core(L + 1);
-        for (int l = 1; l <= L; ++l)
-            for (int pol = 0; pol < 2; ++pol)
-                core[l][pol] = mie(l, pol, rmin, ri);
-        for (int i = 0; i < n; i++)
-            T(i, i) = core[ms[i].l][ms[i].pol];
     }
-    bool split = (sector == 0 || sector == 3) && !std::getenv("IITM_FULL_SECTORS");
+    const bool split = (sector == 0 || sector == 3) && !std::getenv("IITM_FULL_SECTORS");
     auto first = basis(ms, split ? 1 : 0, bullet ? 2 : 1), second = split ? basis(ms, -1, bullet ? 2 : 1) : Basis{};
-    Matrix plus(split ? project(T, first) : Matrix(0)), minus(split ? project(T, second) : Matrix(0));
-    if (split)
-        std::vector<Z>().swap(T.a);
+    Matrix T(n, 0), plus(split ? int(first.ms.size()) : 0, 0), minus(int(second.ms.size()), 0);
+    bool restored = false;
     const bool standing = backend == "cpu" && std::getenv("IITM_FAST_LAYERS") &&
                           !std::getenv("IITM_FULL_Q") && !std::getenv("IITM_COMPLEX_ACTION");
     StandingBlock first_chart, second_chart;
@@ -597,8 +702,11 @@ int main(int argc, char **argv) try {
     if (native_packet) {
         const auto stamp = fs::exists(file) ? fs::last_write_time(file).time_since_epoch().count() : 0;
         work_key = "IITMST1 " + key.str() + " " + std::to_string(done) + " " + std::to_string(stamp);
-        if (has_work)
-            done = restore_standing(work_file, work_key, done, std::min(nr, stop), T, first_chart);
+        if (has_work) {
+            const int base = done;
+            done = restore_standing(work_file, work_key, base, std::min(nr, stop), T, first_chart);
+            restored = done > base;
+        }
     }
     // A second FP64 matrix is required for interleaved mirror blocks. Bound
     // this extra allocation; larger mirror pairs use the host-backed path.
@@ -618,15 +726,48 @@ int main(int argc, char **argv) try {
         throw std::invalid_argument("IITM_CHART_ORTHO must be positive");
     DeviceChart charts[2];
     charts[1].part = 1;
+    // Separate cheap restart points from full T-matrix conversions.
+    const char *finish_option = std::getenv("IITM_CHART_FINISH");
+    const std::string finish = finish_option ? finish_option : "fp32";
+    if (finish != "fp32" && finish != "final" && finish != "fp64")
+        throw std::invalid_argument("IITM_CHART_FINISH expects fp32, final or fp64");
+    const char *save_option = std::getenv("IITM_CHART_SAVE_EVERY");
+    const int chart_save = save_option ? std::stoi(save_option) : 0;
+    if (chart_save < 0)
+        throw std::invalid_argument("negative chart save interval");
+    int portable_layer = done;
     // A chart file continues the march when it belongs to this exact T checkpoint.
     auto chart_key = [&](int part) {
         const auto stamp = fs::exists(file) ? fs::last_write_time(file).time_since_epoch().count() : 0;
-        return "IITMCH1 " + std::to_string(part) + " " + key.str() + " " + std::to_string(done) + " " +
+        return "IITMCH1 " + std::to_string(part) + " " + key.str() + " " + std::to_string(portable_layer) + " " +
                std::to_string(stamp);
     };
     auto chart_file = [&](int part) { return dir / (id + ".chart" + std::to_string(part)); };
-    bool restored = false;
-    if (chart_mode && done > 0 && done < std::min(nr, stop)) {
+    // Both mirror parts are committed by a single rename. A crash during a
+    // write leaves the previous snapshot and the portable checkpoint valid.
+    const fs::path snapshot = dir / (id + ".chart-step");
+    const fs::path snapshot_temp = snapshot.string() + ".tmp";
+    auto snapshot_key = [&]() {
+        return "IITMSTEP1 " + chart_key(0) + " " + std::to_string(split) + " " + std::to_string(chart_ortho);
+    };
+    if (chart_mode && chart_save && done < std::min(nr, stop)) {
+        std::ifstream in(snapshot, std::ios::binary);
+        std::string header, layer;
+        int later = 0;
+        if (std::getline(in, header) && header == snapshot_key() && std::getline(in, layer) &&
+            (std::istringstream(layer) >> later) && later > done && later < std::min(nr, stop)) {
+            restored = (first.ms.empty() || charts[0].read_state(in, first, true)) &&
+                       (!split || second.ms.empty() || charts[1].read_state(in, second, true)) &&
+                       in.peek() == EOF;
+            if (restored) {
+                done = later;
+                std::clog << "chart snapshot resumed at layer " << done << '\n';
+            } else {
+                charts[0].active = charts[1].active = false;
+            }
+        }
+    }
+    if (chart_mode && !restored && done > 0 && done < std::min(nr, stop)) {
         restored = split ? charts[0].restore(chart_file(0), chart_key(0), first) &&
                                charts[1].restore(chart_file(1), chart_key(1), second)
                          : charts[0].restore(chart_file(0), chart_key(0), first);
@@ -655,6 +796,36 @@ int main(int argc, char **argv) try {
         else
             std::clog << "chart continues at layer " << done << '\n';
     }
+#endif
+    if (!restored && done < std::min(nr, stop)) {
+        if (input.is_open()) {
+            if (split)
+                read_mirror(input, ms, plus, first, minus, second);
+            else {
+                T.a.resize(size_t(n) * n);
+                input.read(reinterpret_cast<char *>(T.a.data()), T.a.size() * sizeof(Z));
+            }
+            if (!input || input.peek() != EOF)
+                throw std::runtime_error("incompatible or incomplete checkpoint " + file.string());
+        } else {
+            // The spherical core is diagonal in either reflection eigenbasis.
+            std::vector<std::array<Z, 2>> core(L + 1);
+            for (int l = 1; l <= L; ++l)
+                for (int pol = 0; pol < 2; ++pol)
+                    core[l][pol] = mie(l, pol, rmin, ri);
+            auto initialize = [&](Matrix &part, const Basis &b) {
+                part.a.resize(size_t(part.n) * part.n);
+                for (int i = 0; i < part.n; ++i)
+                    part(i, i) = core[b.ms[i].l][b.ms[i].pol];
+            };
+            initialize(split ? plus : T, first);
+            if (split)
+                initialize(minus, second);
+        }
+    }
+    if (input.is_open())
+        input.close();
+#ifdef WITH_CUDA
     if (chart_mode && !restored && done < std::min(nr, stop)) {
         // A real chart represents an energy-conserving T-matrix only.
         const double defect = split ? std::max(lossless_defect(plus), lossless_defect(minus)) : lossless_defect(T);
@@ -673,7 +844,7 @@ int main(int argc, char **argv) try {
     for (int rad = done; rad < std::min(nr, stop); rad++) {
         auto tic = Clock::now();
         if (fitted)
-            theta = polar_grid(g, radii.x[rad], nt);
+            theta = polar_grid(g, radii.x[rad], nt, allocation);
 #ifdef WITH_CUDA
         if (device_angles) {
             tab.half = int(theta.x.size()) / 2;
@@ -742,7 +913,7 @@ int main(int argc, char **argv) try {
                     }
                     weights_sent = true;
                     if (checkpoint) {
-                        chart.finish(part, b);
+                        chart.finish(part, b, finish == "fp64" || (finish == "final" && rad + 1 == nr));
                         for (Z v : part.a)
                             if (!std::isfinite(v.real()) || !std::isfinite(v.imag()))
                                 throw std::runtime_error("nonfinite chart checkpoint");
@@ -755,6 +926,18 @@ int main(int argc, char **argv) try {
                 march(minus, second);
             } else
                 march(T, first);
+            if (chart_save && !checkpoint && (rad + 1 - done) % chart_save == 0) {
+                std::ofstream out(snapshot_temp, std::ios::binary);
+                out << snapshot_key() << '\n' << rad + 1 << '\n';
+                for (auto &chart : charts)
+                    if (chart.active)
+                        chart.write_state(out, true);
+                out.close();
+                if (!out)
+                    throw std::runtime_error("chart snapshot write failed");
+                fs::rename(snapshot_temp, snapshot);
+                std::clog << "chart snapshot saved at layer " << rad + 1 << '\n';
+            }
         } else
 #endif
         if (split) {
@@ -763,21 +946,23 @@ int main(int argc, char **argv) try {
         } else
             advance(T, first, first_chart);
         if (checkpoint && !save_work) {
-            if (split) {
-                T = Matrix(n);
-                expand(T, plus, first);
-                expand(T, minus, second);
-            }
             std::ofstream out(temp, std::ios::binary);
             out << key.str() << '\n' << rad + 1 << '\n';
-            out.write(reinterpret_cast<const char *>(T.a.data()), T.a.size() * sizeof(Z));
+            if (split)
+                write_mirror(out, ms, plus, first, minus, second);
+            else
+                out.write(reinterpret_cast<const char *>(T.a.data()), T.a.size() * sizeof(Z));
             out.close();
             if (!out)
                 throw std::runtime_error("checkpoint write failed");
             fs::rename(temp, file);
 #ifdef WITH_CUDA
+            if (chart_mode) {
+                portable_layer = rad + 1;
+                fs::remove(snapshot);
+                fs::remove(snapshot_temp);
+            }
             if (chart_mode && rad + 1 == std::min(nr, stop) && rad + 1 < nr) {
-                done = rad + 1;
                 for (int part : {0, 1})
                     if (charts[part].active)
                         charts[part].save(chart_file(part), chart_key(part));
@@ -790,8 +975,6 @@ int main(int argc, char **argv) try {
                 fs::remove(work_file);
             if (abandoned_temp)
                 fs::remove(work_temp);
-            if (split)
-                std::vector<Z>().swap(T.a);
         }
         std::cout << id << " layer " << rad + 1 << "/" << nr << " seconds "
                   << std::chrono::duration<double>(Clock::now() - tic).count() << std::endl;

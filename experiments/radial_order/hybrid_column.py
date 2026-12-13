@@ -36,12 +36,20 @@ def card_available(output):
 
 
 def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cuda_chart=False, packet=32,
-          cpu_finish=(), packet_check=None):
+          cpu_finish=(), packet_check=None, *, chart_save=128, chart_finish="fp32"):
     stages = plan["stages"]
     nr, nt = plan["nr"], plan["nt"]
     shape = plan.get("shape", "prism")
     if shape not in ("prism", "droxtal", "bullet"):
         raise ValueError("Unknown hexagonal profile")
+    frozen = plan.get("polar_frozen", False)
+    if not isinstance(frozen, bool) or (frozen and (shape != "prism" or plan["aspect"] < 1)):
+        raise ValueError("Frozen polar counts require a prism with aspect >= 1")
+    nested = plan.get("radial_nested", False)
+    if not isinstance(nested, bool) or (nested and (not frozen or nr < 24)):
+        raise ValueError("Nested grids require frozen polar counts and at least 24 layers")
+    if packet < 1 or chart_save < 0 or chart_finish not in ("fp32", "final", "fp64"):
+        raise ValueError("Invalid packet size, chart save interval or chart finish")
     both = shape == "bullet"
     if both and not (cpu_only or (cuda_chart and not cpu_finish)):
         raise ValueError("Bullet requires --cpu-only or --cuda-chart without --cpu-finish")
@@ -79,13 +87,15 @@ def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cu
         end = min(stop, done + (packet if device == "cuda" else 32))
         threads = str(cpu_threads if device == "cpu" else host_threads)
         env = dict(os.environ, IITM_HEX_SHAPE=shape, IITM_FAST_LAYERS="1", IITM_LAYER_RULE="radial",
+                   IITM_POLAR_FROZEN="1" if frozen else "0", IITM_RADIAL_NESTED="1" if nested else "0",
                    IITM_CHECKPOINT_EVERY="16", IITM_CUDA_3M_PRODUCTS="1",
                    IITM_CUDA_TF32_PRODUCTS="0", OMP_WAIT_POLICY="PASSIVE",
                    OPENBLAS_NUM_THREADS=threads, OMP_NUM_THREADS=threads)
         if device == "cuda" and cuda_chart:
             # Use the end-of-process checkpoint. A global multiple of packet
             # can land just a few layers after a stage boundary.
-            env.update(IITM_CUDA_CHART="1", IITM_CHECKPOINT_EVERY=str(nr))
+            env.update(IITM_CUDA_CHART="1", IITM_CHECKPOINT_EVERY=str(nr),
+                       IITM_CHART_SAVE_EVERY=str(chart_save), IITM_CHART_FINISH=chart_finish)
             if idx:
                 env["IITM_CHART_FROM"] = str(folders[idx - 1])
         elif device == "cuda" and s in (1, 2) and order >= 340:
@@ -194,6 +204,14 @@ def main():
                         help="With --cuda-chart, leave this mirror block on CPU (repeatable)")
     parser.add_argument("--packet", type=int, default=32,
                         help="Layers per CUDA process and shared-GPU lock (128 suits --cuda-chart)")
+    parser.add_argument("--frozen-polar", action="store_true",
+                        help="Fix polar node counts inside each radial panel of a lossless column")
+    parser.add_argument("--nested-radial", action="store_true",
+                        help="Halve each panel step for doubled Nr. Implies --frozen-polar and Nr >= 24")
+    parser.add_argument("--chart-save", type=int, default=128,
+                        help="Layers between in-process chart snapshots (0 disables them)")
+    parser.add_argument("--chart-finish", choices=("fp32", "final", "fp64"), default=None,
+                        help="Complex solve precision. final uses FP64 only on the last layer")
     args = parser.parse_args()
     if min(args.cpu_threads, args.host_threads, args.average_threads, args.packet) < 1:
         parser.error("Thread counts and the packet length must be positive")
@@ -201,7 +219,18 @@ def main():
         parser.error("--cpu-finish requires --cuda-chart")
     if args.cuda_chart and args.cpu_only:
         parser.error("--cuda-chart needs the card")
+    if args.chart_save < 0 or (args.chart_finish is not None and not args.cuda_chart):
+        parser.error("Use a nonnegative --chart-save and --chart-finish only with --cuda-chart")
     plan = json.loads(args.plan.read_text())
+    if args.nested_radial:
+        plan["radial_nested"] = True
+    if args.frozen_polar or args.nested_radial:
+        plan["polar_frozen"] = True
+    if args.chart_finish is not None and args.chart_finish != "fp32":
+        plan["chart_finish"] = args.chart_finish
+    finish = plan.get("chart_finish", "fp32")
+    if finish != "fp32" and (not args.cuda_chart or args.cpu_finish):
+        parser.error("FP64 chart finish requires --cuda-chart for all blocks")
     output = args.output.resolve()
     if not args.resume:
         output.mkdir(parents=True)
@@ -216,7 +245,7 @@ def main():
         else:
             write(manifest, plan)
         solve(plan, output, args.cpu_only, args.cpu_threads, args.host_threads, args.average_threads,
-              args.cuda_chart, args.packet, args.cpu_finish)
+              args.cuda_chart, args.packet, args.cpu_finish, chart_save=args.chart_save, chart_finish=finish)
 
 
 if __name__ == "__main__":

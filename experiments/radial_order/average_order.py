@@ -13,7 +13,23 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from average import average, check_native_order
 
 
-def average_order(source, output, order, wavelength, threads, angles=None, *, resume_output=False):
+def coarse_block(path, fine_header, size):
+    """Match a complete N-layer frozen block to its 2N-layer counterpart."""
+    with path.open("rb") as stream:
+        header = stream.readline().split()
+        done = int(stream.readline())
+        offset = stream.tell()
+    if (fine_header[0] != b"IITMHEX5" or done < 24 or len(header) != 10 or
+            header[:5] != fine_header[:5] or header[6:] != fine_header[6:] or
+            done != int(header[5]) or done * 2 != int(fine_header[5]) or
+            path.stat().st_size != offset + 16 * size**2):
+        raise ValueError(f"Expected matching complete nested N and 2N blocks at {path}")
+    if not size:
+        return None
+    return np.memmap(path, np.complex128, "r", offset=offset, shape=(size, size), order="F")
+
+
+def average_order(source, output, order, wavelength, threads, angles=None, *, resume_output=False, coarse=None):
     check_native_order(order, ROOT / "build/compact_so3")
     source = source.resolve()
     if order < 1:
@@ -38,7 +54,7 @@ def average_order(source, output, order, wavelength, threads, angles=None, *, re
                     header = stream.readline().split()
                     completed = stream.readline()
                     offset = stream.tell()
-                if (len(header) != 10 or header[0] not in (b"IITMHEX2", b"IITMHEX3", b"IITMDRX3", b"IITMBUL3") or
+                if (len(header) != 10 or header[0] not in (b"IITMHEX2", b"IITMHEX3", b"IITMHEX4", b"IITMHEX5", b"IITMDRX3", b"IITMBUL3") or
                         (common is not None and common != header[:7]) or
                         int(completed) != int(header[5]) or
                         tuple(map(int, header[7:9])) != (sector, parity)):
@@ -47,7 +63,9 @@ def average_order(source, output, order, wavelength, threads, angles=None, *, re
                 full_order, size = int(header[4]), int(header[-1])
                 if order > full_order or path.stat().st_size != offset + 16 * size**2:
                     raise ValueError(f"Invalid order or matrix size in {path}")
-                if order == full_order:
+                # Combine complex amplitudes before the quadratic SO(3) contraction.
+                lower = coarse_block(coarse / name, header, size) if coarse is not None else None
+                if order == full_order and coarse is None:
                     (scratch / name).symlink_to(path)
                     continue
                 # Count the modes in the file's order. A degree prefix is contiguous.
@@ -66,9 +84,13 @@ def average_order(source, output, order, wavelength, threads, angles=None, *, re
                     multiplicity = 2 if sector in (1, 2) else 1
                     for j in range(0, size, 32):
                         tile = matrix[:, j:j+32]
+                        if lower is not None:
+                            tile = (4. * tile - lower[:, j:j+32]) / 3.
+                            if not np.isfinite(tile).all():
+                                raise ValueError(f"Nonfinite extrapolated coefficients in {path}")
                         total += multiplicity * (np.sum(tile.real**2) + np.sum(tile.imag**2))
                         if j < keep:
-                            kept = matrix[:keep, j:min(keep, j+32)]
+                            kept = tile[:keep, :keep-j]
                             retained += multiplicity * (np.sum(kept.real**2) + np.sum(kept.imag**2))
                             np.ascontiguousarray(kept.T).tofile(stream)
         average(scratch, wavelength, ROOT / "build/compact_so3", threads, angles)
@@ -77,12 +99,16 @@ def average_order(source, output, order, wavelength, threads, angles=None, *, re
     report = dict(contraction_order=order, source=str(source.resolve()),
                   omitted_power_fraction=(max(0., 1-retained/total) if total else 0.),
                   contraction_seconds=time.monotonic()-start)
+    if coarse is not None:
+        report.update(radial_extrapolation="(4*T(2N)-T(N))/3", coarse_source=str(coarse.resolve()))
     (output / "contraction.json").write_text(json.dumps(report, indent=2))
     return report
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="Directory with the eight complete native blocks")
+    parser.add_argument("--coarse", type=Path,
+                        help="Matching nested N-layer blocks for Richardson extrapolation of a 2N-layer source")
     parser.add_argument("--order", type=int, required=True, help="Highest multipole in the contraction")
     parser.add_argument("--wavelength", type=float, required=True, help="Physical wavelength in micrometres")
     parser.add_argument("--angles", type=int, default=181, help="Number of uniformly spaced angles including 0 and 180 degrees")
@@ -93,7 +119,7 @@ def main(argv=None):
             or args.wavelength <= 0):
         parser.error("Use positive threads and wavelength, and at least two angles")
     result = average_order(args.source, args.output, args.order, args.wavelength, args.threads,
-                           np.linspace(0., 180., args.angles))
+                           np.linspace(0., 180., args.angles), coarse=args.coarse)
     print(json.dumps(result, indent=2))
 
 

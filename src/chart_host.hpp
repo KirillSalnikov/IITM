@@ -67,7 +67,6 @@ struct DeviceChart {
             o.m = v.m;
             o.pol = v.pol;
             o.index = b.original[i] / b.polarizations;
-            o.mirror = b.mirror[i] / b.polarizations;
             o.jt = float(w.j[0] * s);
             o.yt = float(w.h[0].imag() / s);
             o.jr = v.pol ? float(w.j[1] * s) : 0.f;
@@ -126,6 +125,8 @@ struct DeviceChart {
     // Real parts of the complex solutions span the same space for a lossless T.
     // The first device layer orthonormalizes the chart.
     void start(Matrix &t, const Basis &b, double r, bool cold_resume) {
+        // A failed restore of the other mirror part invalidates both clocks.
+        since = interval = 0;
         waves = modal_waves(b.ms, r);
         StandingBlock chart;
         chart.initialize(t, b, waves, false, .375);
@@ -193,47 +194,70 @@ struct DeviceChart {
         spread = std::max(spread, ratio);
         ++marched;
     }
-    // The chart file continues a march exactly; a T checkpoint loses the FP32 detail.
-    void save(const fs::path &path, const std::string &key) {
+    // A layer-only snapshot includes the adaptive orthogonalization state.
+    // Portable T checkpoints keep the original IITMCH1 layout.
+    void write_state(std::ostream &out, bool intermediate) {
         std::vector<float> regular, irregular;
         cuda_chart_snapshot(part, regular, irregular);
-        fs::path temp = path;
-        temp += ".tmp";
-        std::ofstream out(temp, std::ios::binary);
-        out << key << '\n' << order.size() << '\n';
+        out << order.size() << '\n';
+        if (intermediate)
+            out << marched << ' ' << since << ' ' << interval << '\n';
         out.write(reinterpret_cast<const char *>(scale.data()), scale.size() * sizeof(double));
         out.write(reinterpret_cast<const char *>(regular.data()), regular.size() * sizeof(float));
         out.write(reinterpret_cast<const char *>(irregular.data()), irregular.size() * sizeof(float));
+    }
+    void save(const fs::path &path, const std::string &key) {
+        fs::path temp = path;
+        temp += ".tmp";
+        std::ofstream out(temp, std::ios::binary);
+        out << key << '\n';
+        write_state(out, false);
         out.close();
         if (!out)
             throw std::runtime_error("chart checkpoint write failed");
         fs::rename(temp, path);
     }
-    bool restore(const fs::path &path, const std::string &key, const Basis &b) {
-        std::ifstream in(path, std::ios::binary);
-        std::string header, count;
-        if (!std::getline(in, header) || header != key || !std::getline(in, count) ||
-            std::stoul(count) != b.ms.size())
-            return false;
+    bool read_state(std::istream &in, const Basis &b, bool intermediate) {
         const size_t n = b.ms.size();
-        if (fs::file_size(path) != size_t(in.tellg()) + n * sizeof(double) + 2 * n * n * sizeof(float))
+        std::string line;
+        if (!std::getline(in, line) || line != std::to_string(n))
             return false;
+        int steps = 1, elapsed = 1, cadence = 1;
+        if (intermediate) {
+            if (!std::getline(in, line))
+                return false;
+            std::istringstream meta(line);
+            if (!(meta >> steps >> elapsed >> cadence) || steps < 1 || elapsed < 1 ||
+                cadence < 1 || elapsed > cadence)
+                return false;
+        }
+        const auto start = in.tellg();
+        in.seekg(0, std::ios::end);
+        if (!in || in.tellg() - start < std::streamoff(n * sizeof(double) + 2 * n * n * sizeof(float)))
+            return false;
+        in.seekg(start);
         std::vector<double> saved_scale(n);
         std::vector<float> regular(n * n), irregular(n * n);
         in.read(reinterpret_cast<char *>(saved_scale.data()), n * sizeof(double));
         in.read(reinterpret_cast<char *>(regular.data()), regular.size() * sizeof(float));
         in.read(reinterpret_cast<char *>(irregular.data()), irregular.size() * sizeof(float));
-        if (!in)
+        if (!in || !std::all_of(saved_scale.begin(), saved_scale.end(),
+                                 [](double x) { return x > 0. && std::isfinite(x); }))
             return false;
         set_order(b);
         scale = std::move(saved_scale);
         adopt.clear();
         cuda_chart_upload(part, int(n), q, regular, irregular, same_m_pairs(b));
         active = true;
-        marched = 1; // the saved chart is orthonormal
-        since = 1;
-        interval = 1; // relearn the interval after a restart
+        marched = steps;
+        since = elapsed;
+        interval = cadence;
         return true;
+    }
+    bool restore(const fs::path &path, const std::string &key, const Basis &b) {
+        std::ifstream in(path, std::ios::binary);
+        std::string header;
+        return std::getline(in, header) && header == key && read_state(in, b, false) && in.peek() == EOF;
     }
     // A chart of a lower order continues at the next stage. Like the T promotion
     // of the driver, the old solutions have no component on the added modes and
@@ -304,21 +328,29 @@ struct DeviceChart {
         interval = 1;
         return true;
     }
-    void finish(Matrix &t, const Basis &b) {
+    void finish(Matrix &t, const Basis &b, bool fp64) {
         const int n = order.size();
         std::vector<float> y;
-        spread = std::max(spread, cuda_chart_matrix(part, modes(b, false), y));
         t.n = n;
         t.a.assign(size_t(n) * n, Z());
         const Z I(0, 1);
+        auto unpack = [&](int first, int count, auto read) {
 #pragma omp parallel for schedule(static)
-        for (int e = 0; e < n; ++e)
-            for (int d = 0; d < n; ++d) {
-                const int i = order[d], j = order[e];
-                const size_t at = 2 * (size_t(d) * n + e);
-                const Z v(y[at], y[at + 1]);
-                const Z pi = b.ms[i].pol ? I : Z(1), pj = b.ms[j].pol ? I : Z(1);
-                t(i, j) = (pi * v * std::conj(pj) / scale[i]) / scale[j];
-            }
+            for (int e = 0; e < n; ++e)
+                for (int d = first; d < first + count; ++d) {
+                    const int i = order[d], j = order[e];
+                    const Z v = read(size_t(d - first) * n + e);
+                    const Z pi = b.ms[i].pol ? I : Z(1), pj = b.ms[j].pol ? I : Z(1);
+                    t(i, j) = (pi * v * std::conj(pj) / scale[i]) / scale[j];
+                }
+        };
+        ChartSink sink;
+        if (fp64)
+            sink = [&](int first, int count, const Z *tile) {
+                unpack(first, count, [&](size_t i) { return tile[i]; });
+            };
+        spread = std::max(spread, cuda_chart_matrix(part, modes(b, false), y, sink));
+        if (!fp64)
+            unpack(0, n, [&](size_t i) { return Z(y[2 * i], y[2 * i + 1]); });
     }
 };

@@ -8,19 +8,17 @@ struct AzimuthGroup {
 };
 
 inline void pack_angular_modes(RealArray &packed, const std::vector<int> &ids, const Basis &basis,
-                               const Angular &angular, bool radial, bool mirror, const double *weights,
+                               const Angular &angular, bool radial, const double *wu, const double *wv,
                                int start, int count) {
     for (int j = 0; j < int(ids.size()); ++j) {
         const int id = ids[j];
-        const int original = mirror ? basis.mirror[id] : basis.original[id];
-        const size_t offset = size_t(original) * angular.half + start;
+        const size_t offset = size_t(basis.original[id]) * angular.half + start;
         double *dst = &packed(0, j);
-        const double sign = mirror ? column_phase(basis, id) : 1.;
         if (radial) {
             const double *d = angular.d.data() + offset;
 #pragma omp simd
             for (int k = 0; k < count; ++k)
-                dst[k] = d[k] * (weights ? weights[k] : sign);
+                dst[k] = wu ? d[k] * wu[k] : d[k];
         } else {
             // Swapping the two components for electric modes gives exactly
             // the pi*tau + tau*pi cross-polarization term in material_rows().
@@ -29,9 +27,8 @@ inline void pack_angular_modes(RealArray &packed, const std::vector<int> &ids, c
             const double *v = (electric ? angular.pi : angular.tau).data() + offset;
 #pragma omp simd
             for (int k = 0; k < count; ++k) {
-                const double factor = weights ? weights[k] : sign;
-                dst[k] = u[k] * factor;
-                dst[k + count] = v[k] * factor;
+                dst[k] = wu ? u[k] * wu[k] : u[k];
+                dst[k + count] = wv ? v[k] * wv[k] : v[k];
             }
         }
     }
@@ -53,29 +50,48 @@ inline void grouped_material(const Basis &basis, const Angular &angular,
     }
     const double epsilon = geometry.index * geometry.index;
     const double scale = width * radius * radius * (epsilon - 1.) * 6. / M_PI;
+    std::vector<double> sum(nt), difference(nt);
     for (auto col = groups.begin(); col != groups.end(); ++col) {
+        // Within one column group the right operand is independent of m.
+        // Only the m == m' product also integrates over complete circles.
+        RealArray right[2];
         for (auto row = groups.begin(); row != std::next(col); ++row) {
             const int m = row->first, mp = col->first;
-            const bool use_mirror = basis.eigen && m && mp;
+            const int start = m == mp ? 0 : support.first;
+            const int count = (m == mp ? nt : support.second) - start;
+            if (!count)
+                continue;
+            const double *wu = fourier_table.data() + size_t(std::abs(m - mp) / 6) * nt + start;
+            const double *wv = wu;
+            if (basis.eigen && m && mp) {
+                // d(-m') and tau(-m') acquire (-1)^m', pi acquires its negative.
+                // With column_phase and the electric swap the reflected u and
+                // radial component have sign -eigen*(-1)^m'; v has the opposite.
+                // Fold both harmonics into one product, even for mixed polarizations.
+                const double phase = mp % 2 ? basis.eigen : -basis.eigen;
+                const double *reflected = fourier_table.data() + size_t((m + mp) / 6) * nt + start;
+#pragma omp simd
+                for (int k = 0; k < count; ++k) {
+                    const double w = phase * reflected[k];
+                    sum[k] = wu[k] + w;
+                    difference[k] = wu[k] - w;
+                }
+                wu = sum.data();
+                wv = difference.data();
+            }
             for (bool radial : {false, true}) {
                 const auto &rows = radial ? row->second.electric : row->second.modes;
                 const auto &cols = radial ? col->second.electric : col->second.modes;
                 if (rows.empty() || cols.empty())
                     continue;
-                RealArray block(rows.size(), cols.size());
-                for (int term = 0; term <= int(use_mirror); ++term) {
-                    const int harmonic = std::abs(m - (term ? -mp : mp)) / 6;
-                    const int start = harmonic ? support.first : 0;
-                    const int count = (harmonic ? support.second : nt) - start;
-                    if (!count)
-                        continue;
-                    const int depth = radial ? count : 2 * count;
-                    RealArray left(depth, rows.size()), right(depth, cols.size());
-                    const double *weights = fourier_table.data() + size_t(harmonic) * nt + start;
-                    pack_angular_modes(left, rows, basis, angular, radial, false, weights, start, count);
-                    pack_angular_modes(right, cols, basis, angular, radial, term, nullptr, start, count);
-                    transpose_product(left, right, block, 1., 1.);
+                const int depth = radial ? count : 2 * count;
+                RealArray block(rows.size(), cols.size()), left(depth, rows.size());
+                pack_angular_modes(left, rows, basis, angular, radial, wu, wv, start, count);
+                if (right[radial].rows != depth) {
+                    right[radial] = RealArray(depth, cols.size());
+                    pack_angular_modes(right[radial], cols, basis, angular, radial, nullptr, nullptr, start, count);
                 }
+                transpose_product(left, right[radial], block);
                 for (int j = 0; j < int(cols.size()); ++j) {
                     const int end = row == col ? j + 1 : int(rows.size());
                     for (int i = 0; i < end; ++i) {

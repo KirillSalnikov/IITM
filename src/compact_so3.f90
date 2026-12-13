@@ -67,7 +67,7 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
    call read_line(unit,line)
    read(line,*)magic,ka,ri,aspect,saved_order,nr,ntheta,sector,parity,nm
    if(both_polarizations.neqv.(magic=='IITMBUL3')) error stop 'invalid polarization layout'
-   if(magic/='IITMDRX3'.and.magic/='IITMBUL3'.and.magic/='IITMHEX1'.and.magic/='IITMHEX2'.and.magic/='IITMHEX3'.and.magic/='IITMFAC1'.and.magic/='IITMFAC2'.and.magic/='IITMPLN1') error stop 'wrong IITM block format'
+   if(magic/='IITMDRX3'.and.magic/='IITMBUL3'.and.magic/='IITMHEX1'.and.magic/='IITMHEX2'.and.magic/='IITMHEX3'.and.magic/='IITMHEX4'.and.magic/='IITMHEX5'.and.magic/='IITMFAC1'.and.magic/='IITMFAC2'.and.magic/='IITMPLN1') error stop 'wrong IITM block format'
    if(s==0.and.p==0)then
     first_magic=magic; physics=[ka,aspect]; first_ri=ri; grid=[nr,ntheta]
    endif

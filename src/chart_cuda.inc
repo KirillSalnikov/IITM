@@ -36,7 +36,6 @@ __global__ void chart_assemble(const ChartMode *modes, int n, int q, int eigen, 
     constexpr int pitch = chart_chunk + 1;
     __shared__ float ru[chart_tile][pitch], rv[chart_tile][pitch], rd[chart_tile][pitch];
     __shared__ float cu[chart_tile][pitch], cv[chart_tile][pitch], cd[chart_tile][pitch];
-    __shared__ float mu[chart_tile][pitch], mv[chart_tile][pitch], md[chart_tile][pitch];
     const bool active = i < n && j < n && i <= j;
     int row_m = 0, col_m = 0, row_pol = 0, col_pol = 0;
     if (active) {
@@ -49,7 +48,11 @@ __global__ void chart_assemble(const ChartMode *modes, int n, int q, int eigen, 
     const bool radial = active && row_pol && col_pol;
     const float *w0 = weight + size_t(abs(row_m - col_m) / 6) * nt;
     const float *w1 = weight + size_t(abs(row_m + col_m) / 6) * nt;
-    const float sign = col_pol ? -eigen : eigen;
+    // After the electric component swap and the incident reflection phase,
+    // u and d acquire -eigen*(-1)^m, while v has the opposite sign. Reuse
+    // the same two products for m and -m, keeping the FP32 partial sums
+    // separate until their FP64 accumulation (see grouped_material.hpp).
+    const float sign = (col_m & 1) ? eigen : -eigen;
     double tang = 0., rad = 0.;
     for (int base = begin; base < end; base += chart_chunk) {
         const int count = min(chart_chunk, end - base);
@@ -68,19 +71,11 @@ __global__ void chart_assemble(const ChartMode *modes, int n, int q, int eigen, 
             }
             if (ci < n) {
                 const ChartMode &v = modes[ci];
-                size_t p = size_t(v.index) * nt + base + node;
-                float pp = float(pi[p]), tt = float(tau[p]);
+                const size_t p = size_t(v.index) * nt + base + node;
+                const float pp = float(pi[p]), tt = float(tau[p]);
                 cu[mode][node] = v.pol ? tt : pp;
                 cv[mode][node] = v.pol ? pp : tt;
                 cd[mode][node] = v.pol ? float(ang[p]) : 0.f;
-                if (eigen) {
-                    p = size_t(v.mirror) * nt + base + node;
-                    pp = float(pi[p]);
-                    tt = float(tau[p]);
-                    mu[mode][node] = v.pol ? tt : pp;
-                    mv[mode][node] = v.pol ? pp : tt;
-                    md[mode][node] = v.pol ? float(ang[p]) : 0.f;
-                }
             }
         }
         __syncthreads();
@@ -88,15 +83,17 @@ __global__ void chart_assemble(const ChartMode *modes, int n, int q, int eigen, 
             float s0 = 0.f, r0 = 0.f, s1 = 0.f, r1 = 0.f;
             for (int t = 0; t < count; ++t) {
                 const float w = w0[base + t];
-                s0 += w * (ru[ty][t] * cu[tx][t] + rv[ty][t] * cv[tx][t]);
-                r0 += w * rd[ty][t] * cd[tx][t];
-            }
-            if (mirror)
-                for (int t = 0; t < count; ++t) {
-                    const float w = w1[base + t];
-                    s1 += w * (ru[ty][t] * mu[tx][t] + rv[ty][t] * mv[tx][t]);
-                    r1 += w * rd[ty][t] * md[tx][t];
+                const float uu = ru[ty][t] * cu[tx][t], vv = rv[ty][t] * cv[tx][t];
+                s0 += w * (uu + vv);
+                if (radial)
+                    r0 += w * rd[ty][t] * cd[tx][t];
+                if (mirror) {
+                    const float reflected = w1[base + t];
+                    s1 += reflected * (uu - vv);
+                    if (radial)
+                        r1 += reflected * rd[ty][t] * cd[tx][t];
                 }
+            }
             tang += double(s0) + double(sign) * s1;
             rad += double(r0) + double(sign) * r1;
         }
@@ -275,6 +272,22 @@ __global__ void chart_finish_input(const ChartMode *modes, const float *regular,
     m[id] = make_cuFloatComplex(regular[id], b * modes[i].weight);
     r[j + size_t(n) * i] = make_cuFloatComplex(0.f, -b);
 }
+// The same M in FP64 (from the FP32 chart), for the FP64 conversion.
+__global__ void chart_finish_matrix64(const ChartMode *modes, const float *regular, const float *irregular, int n,
+                                      cuDoubleComplex *m) {
+    const size_t id = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (id >= size_t(n) * n)
+        return;
+    m[id] = make_cuDoubleComplex(regular[id], double(irregular[id]) * modes[id % n].weight);
+}
+// Columns first .. first + count - 1 of R = (-i B)^T, for a chunk of the FP64 solve.
+__global__ void chart_finish_rhs64(const float *irregular, int n, int first, int count, cuDoubleComplex *r) {
+    const size_t id = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (id >= size_t(n) * count)
+        return;
+    const int j = id % n, i = first + int(id / n);
+    r[id] = make_cuDoubleComplex(0., -double(irregular[i + size_t(n) * j]));
+}
 inline unsigned chart_blocks(size_t count) { return unsigned((count + 255) / 256); }
 // Right-multiply the chart by the inverse Cholesky factor of its weighted Gram matrix.
 double chart_orthonormalize(ChartStorage &s, ChartPart &p) {
@@ -431,8 +444,7 @@ double cuda_chart_layer(int part, const std::vector<ChartMode> &modes, const Cha
     return spread;
 }
 void cuda_chart_snapshot(int part, std::vector<float> &regular, std::vector<float> &irregular) {
-    // cuda_chart_matrix already orthonormalized this exact state. Repeating
-    // both SYRKs, Cholesky and the two triangular solves changes it needlessly.
+    // Intermediate saves only read the chart and never perturb the layer recurrence.
     auto &p = chart_storage().part[part];
     const size_t nn = size_t(p.n) * p.n;
     regular.resize(nn);
@@ -440,7 +452,8 @@ void cuda_chart_snapshot(int part, std::vector<float> &regular, std::vector<floa
     CHECK(cudaMemcpy(regular.data(), p.regular.p, nn * sizeof(float), cudaMemcpyDeviceToHost));
     CHECK(cudaMemcpy(irregular.data(), p.irregular.p, nn * sizeof(float), cudaMemcpyDeviceToHost));
 }
-double cuda_chart_matrix(int part, const std::vector<ChartMode> &modes, std::vector<float> &y) {
+double cuda_chart_matrix(int part, const std::vector<ChartMode> &modes, std::vector<float> &y,
+                         const ChartSink &sink) {
     auto &s = chart_storage();
     auto &d = device();
     auto &p = s.part[part];
@@ -451,6 +464,36 @@ double cuda_chart_matrix(int part, const std::vector<ChartMode> &modes, std::vec
     // Free the layer buffers: the two complex matrices need their room.
     for (auto *b : {&s.vt, &s.field, &s.x, &s.vr, &s.coupled, &s.response, &s.radial_field, &s.radial_x})
         b->release();
+    if (sink) {
+        // LU and transposed solve adapted from bigflyy/IITM 0d9c83d.
+        // Transfer directly in FP64 without allocating a second host matrix.
+        Buffer<cuDoubleComplex> m, r, work;
+        m.reserve(nn);
+        chart_finish_matrix64<<<chart_blocks(nn), 256>>>(s.modes.p, p.regular.p, p.irregular.p, n, m.p);
+        CHECK(cudaGetLastError());
+        int lwork = 0;
+        CHECK(cusolverDnZgetrf_bufferSize(d.solver, n, n, m.p, n, &lwork));
+        work.reserve(lwork);
+        d.piv.reserve(n);
+        CHECK(cusolverDnZgetrf(d.solver, n, n, m.p, n, work.p, d.piv.p, d.info.p));
+        d.check_info();
+        work.release();
+        const int chunk = int(std::max<size_t>(1, std::min<size_t>(n, (size_t(128) << 20) / (16 * size_t(n)))));
+        r.reserve(size_t(n) * chunk);
+        std::vector<Z> host(size_t(n) * chunk);
+        for (int first = 0; first < n; first += chunk) {
+            const int count = std::min(chunk, n - first);
+            const size_t size = size_t(n) * count;
+            chart_finish_rhs64<<<chart_blocks(size), 256>>>(p.irregular.p, n, first, count, r.p);
+            CHECK(cudaGetLastError());
+            // Y M = -i B  <=>  M^T Y^T = (-i B)^T, column by column of (-i B)^T.
+            CHECK(cusolverDnZgetrs(d.solver, CUBLAS_OP_T, n, count, m.p, n, d.piv.p, r.p, n, d.info.p));
+            d.check_info();
+            CHECK(cudaMemcpy(host.data(), r.p, size * sizeof(Z), cudaMemcpyDeviceToHost));
+            sink(first, count, host.data());
+        }
+        return spread;
+    }
     Buffer<cuFloatComplex> m, r;
     m.reserve(nn);
     r.reserve(nn);

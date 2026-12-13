@@ -1,5 +1,7 @@
 #pragma once
 #include <vector>
+#include <complex>
+#include <functional>
 // Lossless layers in a real standing-wave chart that stays on the device.
 // The chart holds N real solutions as coefficients of regular and irregular
 // waves. A layer costs real FP32 matrix products; every few layers (adapted to
@@ -8,7 +10,7 @@
 // Rows use the device ordering: electric modes first, then magnetic modes.
 struct ChartMode {
     int m, pol;        // azimuthal index and wave type
-    int index, mirror; // rows of the mode and of its mirror image in the angular tables
+    int index;         // row of the mode in the angular tables
     int shift;         // binary exponent of old row scale / new row scale
     float jt, yt;      // balanced tangential regular and irregular radial factors
     float jr, yr;      // the same for the radial component of electric modes
@@ -32,11 +34,14 @@ void cuda_chart_upload(int part, int n, int q, const std::vector<float> &regular
 // layer re-orthonormalized the chart, otherwise 0.
 double cuda_chart_layer(int part, const std::vector<ChartMode> &modes, const ChartLayer &layer,
                         const std::vector<double> &fourier);
-// Save the state just used by cuda_chart_matrix, without changing its basis.
+// Save the current device state without an extra orthonormalization.
 void cuda_chart_snapshot(int part, std::vector<float> &regular, std::vector<float> &irregular);
 // T-matrix of the chart in device row order, Y = -i B (A + i B/scale^2)^-1,
 // with A, B the balanced regular and irregular coefficients. Returned
 // transposed and in FP32: y[e + n d] = Y(d, e). The device chart stays valid.
-double cuda_chart_matrix(int part, const std::vector<ChartMode> &modes, std::vector<float> &y);
+// An optional sink receives completed FP64 columns of the transpose in bounded tiles.
+using ChartSink = std::function<void(int first, int count, const std::complex<double> *tile)>;
+double cuda_chart_matrix(int part, const std::vector<ChartMode> &modes, std::vector<float> &y,
+                         const ChartSink &sink = {});
 // One-time conditioning for a dense, lossless FP64 checkpoint without a saved chart.
 void cuda_chart_condition(int n, std::vector<double> &regular, std::vector<double> &irregular);
