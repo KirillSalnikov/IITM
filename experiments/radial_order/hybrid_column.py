@@ -179,6 +179,20 @@ def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cu
                 env["IITM_CHART_FROM"] = str(folders[idx - 1])
         elif device == "cuda" and s in (1, 2) and order >= 340:
             env.setdefault("IITM_CUDA_TILE", "512")
+        trial = None
+        measure = False
+        if (project and device == "cuda" and s in (1, 2)
+                and env.get("IITM_CHART_PIPELINE") == "auto"
+                and env.get("IITM_BULLET_FACTORED") == "1"):
+            from chart_pipeline import PipelineTrial
+            n = 2*restricted_count(order, s, cap)
+            if n >= int(env["IITM_CHART_HOST_FROM"]):
+                trial = PipelineTrial(output, ROOT/"build/iitm_hex_cuda", order, s, done, path.with_suffix(".state"))
+                env["IITM_CHART_PIPELINE"] = "1" if trial.enabled else "0"
+                measure = idx > 0 and trial.can_measure(plan,n,end)
+                if measure:
+                    end = done + 8
+                    env["IITM_CHART_LOG"] = "1"
         command = [ROOT / "build" / f"iitm_hex_{device}",
                    *map(str, (plan["ka"], plan["index"], plan["aspect"], order, nr, nt, s, p)),
                    device, folder, str(end), plan["radial_grid"]]
@@ -189,6 +203,12 @@ def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cu
         with (folder / f"s{s}p{p}.{device}.log").open("a+b") as log:
             start = log.tell()
             result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+            if result.returncode > 0 and trial and trial.enabled and latest(idx,s,p) != end:
+                trial.disable("runtime failure")
+                env["IITM_CHART_PIPELINE"] = "0"
+                log.write(b"Retrying the projected packet with synchronous transfers\n")
+                log.flush()
+                result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT)
             if (result.returncode and project and device == "cuda"
                     and env.get("IITM_BULLET_FACTORED") == "1"):
                 # The .state is replaced only at the end of a projected packet.
@@ -206,8 +226,17 @@ def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cu
                     env["IITM_CUDA_TILE"] = "256"
                     result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT)
             result.check_returncode()
+            if measure:
+                reference_seconds = time.monotonic() - begin
+                log.seek(start)
+                reference_log = log.read()
         if latest(idx, s, p) != end:
             raise RuntimeError(f"Missing layer {end} of {path}")
+        if measure:
+            try:
+                trial.measure(command,env,reference_log,reference_seconds)
+            except (OSError, ValueError) as exc:
+                print(f"Transfer trial skipped: {exc}", flush=True)
         if packet_check is not None:
             packet_check(path.with_suffix(".state") if project and end < nr else path, end)
         if project and end == nr:

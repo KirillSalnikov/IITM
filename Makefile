@@ -48,7 +48,7 @@ $(BUILD)/iitm_mesh_cpu: src/mesh.cpp src/dense.cpp $(HEADERS) | $(BUILD)
 $(BUILD)/iitm_mesh_cuda: src/mesh.cpp src/dense.cpp $(HEADERS) $(BUILD)/dense_cuda.o | $(BUILD)
 	$(CXX) $(COMMON) -DWITH_CUDA src/mesh.cpp src/dense.cpp $(BUILD)/dense_cuda.o $(OPENBLAS) -lcusolver -lcublas -lcudart -ldl -o $@
 
-$(BUILD)/dense_cuda.o: src/dense_cuda.cu src/fast_cuda.hpp src/dense.hpp src/mesh_cuda.hpp src/mesh_cuda_kernels.inc src/chart_cuda.hpp src/chart_cuda.inc src/chart_factored.inc | $(BUILD)
+$(BUILD)/dense_cuda.o: src/dense_cuda.cu src/fast_cuda.hpp src/dense.hpp src/mesh_cuda.hpp src/mesh_cuda_kernels.inc src/chart_cuda.hpp src/chart_cuda.inc src/chart_factored.inc src/chart_transfer.inc | $(BUILD)
 	$(NVCC) -O3 -Xcompiler=-fopenmp -std=c++17 -arch=$(ARCH) -c $< -o $@
 
 $(BUILD)/check_shifted_sphere: tests/shifted_sphere.cpp src/interface_layer.hpp $(HEADERS) src/dense.cpp | $(BUILD)
@@ -79,6 +79,7 @@ check: $(BUILD)/iitm_hex_cpu_chart $(BUILD)/check_chart_policy $(BUILD)/check_ra
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_absorption.py
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_cpu_chart.py
 	OPENBLAS_NUM_THREADS=1 python3 tests/check_bullet_band.py
+	OPENBLAS_NUM_THREADS=1 python3 tests/check_chart_pipeline.py
 
 check-cuda: $(BUILD)/check_scaled_waves $(BUILD)/check_shifted_sphere $(BUILD)/iitm_mesh_cuda $(BUILD)/iitm_mesh_cpu $(BUILD)/iitm_hex_cpu $(BUILD)/compact_so3 $(BUILD)/iitm_hex_cuda
 	$(BUILD)/check_scaled_waves
@@ -87,3 +88,4 @@ check-cuda: $(BUILD)/check_scaled_waves $(BUILD)/check_shifted_sphere $(BUILD)/i
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_obj.py --cuda
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_joined.py --cuda
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_absorption.py --cuda
+	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_chart_pipeline.py --cuda

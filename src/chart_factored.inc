@@ -209,7 +209,7 @@ struct PolarProduct {
                                       rows, grouped + g.offset[k], n, &one, grouped_x + g.offset[k], n));
             }
     }
-    void advance(ChartStorage &s, ChartPart &p, const ChartLayer &layer, float *vr) {
+    void advance(ChartStorage &s, ChartPart &p, const ChartLayer &layer, float *vr, bool stream, bool rescale_tile) {
         auto &d = device();
         auto &shell = shell_storage();
         auto &g = p.groups;
@@ -237,14 +237,28 @@ struct PolarProduct {
             CHECK(cudaGetLastError());
         }
         if (std::getenv("IITM_CHART_LOG"))
-            std::fprintf(stderr,"polar product n=%d q=%d nodes=%d columns=%d host=%d\n",n,q,nodes,width,int(p.spill()));
-        for (int first=0; first<n; first+=width) {
+            std::fprintf(stderr,"polar product n=%d q=%d nodes=%d columns=%d host=%d pipeline=%d\n",
+                         n,q,nodes,width,int(p.spill()),int(stream));
+        // Reuse the synchronous A,B buffers as two alternating B tiles.
+        // A lives in the orthogonalization workspace between layers.
+        int tiles = 0;
+        if (stream) s.transfers.begin();
+        for (int first=0; first<n; first+=width,++tiles) {
             const int cols=std::min(n-first,width);
             const size_t base=size_t(n)*first, bytes=size_t(n)*cols*sizeof(float);
             const unsigned nb=chart_blocks(size_t(n)*cols), rb=chart_blocks(size_t(q)*cols);
             float *a=p.spill()?host_a:p.regular.p+base;
             float *b=p.spill()?host_a+nw:p.irregular.p+base;
-            if (p.spill()) {
+            auto &slot = s.transfers.slots[tiles&1];
+            if (stream) {
+                a = s.vt.p + base;
+                b = host_a + (tiles&1)*nw;
+                slot.upload(b,p.host_b.data()+base,size_t(cols)*n);
+                if (rescale_tile) {
+                    chart_rescale<<<nb,256>>>(s.modes.p,n,cols,a,b);
+                    CHECK(cudaGetLastError());
+                }
+            } else if (p.spill()) {
                 CHECK(cudaMemcpy(a,p.host_a.data()+base,bytes,cudaMemcpyHostToDevice));
                 CHECK(cudaMemcpy(b,p.host_b.data()+base,bytes,cudaMemcpyHostToDevice));
             }
@@ -261,10 +275,13 @@ struct PolarProduct {
             chart_factor_scatter<<<nb,256>>>(g.perm.p,grouped_x,n,cols,true,x);
             chart_update<<<nb,256>>>(s.modes.p,x,rx,n,q,cols,a,b,shell.invalid.p);
             CHECK(cudaGetLastError());
-            if (p.spill()) {
+            if (stream) {
+                slot.download(b);
+            } else if (p.spill()) {
                 CHECK(cudaMemcpy(p.host_a.data()+base,a,bytes,cudaMemcpyDeviceToHost));
                 CHECK(cudaMemcpy(p.host_b.data()+base,b,bytes,cudaMemcpyDeviceToHost));
             }
         }
+        if (stream) s.transfers.finish(tiles);
     }
 };

@@ -22,11 +22,20 @@ struct ChartPart {
     size_t pair_count = 0;
     int n = 0, q = 0;
 };
+#include "chart_transfer.inc"
 struct ChartStorage {
     ChartPart part[2];
     Buffer<ChartMode> modes;
     Buffer<float> weights, vt, field, x, vr, coupled, response, radial_field, radial_x, work, column;
-
+    ChartTransfers transfers;
+    // The last triangular solve leaves the entire regular matrix in vt.
+    // Until flushed, vt is authoritative and host_a may be stale.
+    ChartPart *cached = nullptr;
+    void flush_regular() {
+        if (!cached) return;
+        CHECK(cudaMemcpy(cached->host_a.data(),vt.p,cached->host_a.size()*sizeof(float),cudaMemcpyDeviceToHost));
+        cached = nullptr;
+    }
 };
 ChartStorage &chart_storage() {
     static ChartStorage storage;
@@ -251,9 +260,9 @@ __global__ void chart_update(const ChartMode *modes, const float *x, const float
     if (!isfinite(a) || !isfinite(b))
         atomicExch(invalid, 1);
 }
-__global__ void chart_rescale(const ChartMode *modes, int n, float *regular, float *irregular) {
+__global__ void chart_rescale(const ChartMode *modes, int n, int cols, float *regular, float *irregular) {
     const size_t id = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (id >= size_t(n) * n)
+    if (id >= size_t(n) * cols)
         return;
     const int shift = modes[id % n].shift;
     if (shift) {
@@ -331,7 +340,7 @@ __global__ void chart_finish_rhs64(const float *irregular, int n, int first, int
 inline unsigned chart_blocks(size_t count) { return unsigned((count + 255) / 256); }
 #include "chart_factored.inc"
 // Right-multiply the chart by the inverse Cholesky factor of its weighted Gram matrix.
-double chart_orthonormalize(ChartStorage &s, ChartPart &p) {
+double chart_orthonormalize(ChartStorage &s, ChartPart &p, bool keep_regular = false) {
     auto &d = device();
     const int n = p.n;
     const size_t nn = size_t(n) * n;
@@ -382,7 +391,10 @@ double chart_orthonormalize(ChartStorage &s, ChartPart &p) {
             CHECK(cudaGetLastError());
             CHECK(cublasStrsm(d.blas, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
                               CUBLAS_DIAG_NON_UNIT, n, n, &one, s.field.p, n, s.vt.p, n));
-            CHECK(cudaMemcpy(block->data(), s.vt.p, nn*sizeof(float), cudaMemcpyDeviceToHost));
+            if (keep_regular && block == &p.host_a)
+                s.cached = &p;
+            else
+                CHECK(cudaMemcpy(block->data(), s.vt.p, nn*sizeof(float), cudaMemcpyDeviceToHost));
         }
     }
     chart_diagonal<<<chart_blocks(n), 256>>>(s.field.p, n, s.column.p);
@@ -401,7 +413,7 @@ double chart_orthonormalize(ChartStorage &s, ChartPart &p) {
                       &one, s.field.p, n, p.irregular.p, n));
     return double(high) / low;
 }
-void chart_modes(ChartStorage &s, ChartPart &p, const std::vector<ChartMode> &modes) {
+bool chart_modes(ChartStorage &s, ChartPart &p, const std::vector<ChartMode> &modes, bool defer = false) {
     if (int(modes.size()) != p.n)
         throw std::invalid_argument("chart mode count differs from the uploaded chart");
     upload_array(s.modes, modes);
@@ -411,6 +423,11 @@ void chart_modes(ChartStorage &s, ChartPart &p, const std::vector<ChartMode> &mo
     if (shifted && p.spill()) {
         // Apply the same exact powers of two as chart_rescale, before Gram.
         const int n = p.n;
+        if (defer) {
+            for (const auto &mode : modes)
+                if (std::abs(mode.shift)>126) throw std::runtime_error("excessive chart rescaling");
+            return true;
+        }
         std::vector<float> fa(n), fb(n);
         for (int i=0; i<n; ++i) {
             if (std::abs(modes[i].shift)>126) throw std::runtime_error("excessive chart rescaling");
@@ -427,9 +444,10 @@ void chart_modes(ChartStorage &s, ChartPart &p, const std::vector<ChartMode> &mo
             }
         }
     } else if (shifted) {
-        chart_rescale<<<chart_blocks(size_t(p.n) * p.n), 256>>>(s.modes.p, p.n, p.regular.p, p.irregular.p);
+        chart_rescale<<<chart_blocks(size_t(p.n) * p.n), 256>>>(s.modes.p, p.n, p.n, p.regular.p, p.irregular.p);
         CHECK(cudaGetLastError());
     }
+    return false;
 }
 } // namespace
 void cuda_chart_upload(int part, int n, int q, std::vector<float> &regular,
@@ -464,23 +482,30 @@ double cuda_chart_layer(int part, const std::vector<ChartMode> &modes, const Cha
     const int n = p.n, q = p.q, nt = layer.nodes;
     const size_t nn = size_t(n) * n, qq = size_t(q) * q, qn = size_t(q) * n;
     const float one = 1.f, zero = 0.f;
-    chart_modes(s, p, modes);
+    const char *tile_env = std::getenv("IITM_CHART_TILE");
+    const int width = tile_env ? std::min(n, std::stoi(tile_env)) : n;
+    if (width <= 0) throw std::invalid_argument("IITM_CHART_TILE must be positive");
+    PolarProduct polar;
+    const bool factored = polar.prepare(p, modes, layer, width);
+    const char *pipeline = std::getenv("IITM_CHART_PIPELINE");
+    // Restricted to unsplit host-backed polar products. A dense layer or
+    // change of part must first recover the current host state.
+    const bool stream = factored && p.spill() && !layer.eigen && pipeline &&
+                        std::string(pipeline) == "1" && (layer.orthonormalize || s.cached == &p) &&
+                        s.transfers.prepare(size_t(n)*width);
+    if (!stream || layer.orthonormalize) s.flush_regular();
+    const bool rescale_tile = chart_modes(s,p,modes,stream && !layer.orthonormalize);
     double spread = 0.;
     if (layer.orthonormalize)
-        spread = chart_orthonormalize(s, p);
+        spread = chart_orthonormalize(s, p, stream);
     if (layer.new_weights) {
         std::vector<float> weights(fourier.begin(), fourier.end());
         upload_array(s.weights, weights);
     }
     // Gram is dead before assembly. Once Vr contains the radial response,
     // the two q by q temporary matrices become column buffers for the march.
-    const char *tile_env = std::getenv("IITM_CHART_TILE");
-    const int width = tile_env ? std::min(n, std::stoi(tile_env)) : n;
-    if (width <= 0) throw std::invalid_argument("IITM_CHART_TILE must be positive");
     const size_t nw = size_t(n)*width, qw = size_t(q)*width;
     s.field.reserve(nn);
-    PolarProduct polar;
-    const bool factored = polar.prepare(p, modes, layer, width);
     if (!factored && !p.spill()) s.vr.reserve(qq);
     float *vt = s.field.p, *vr = s.vr.p;
     float *host_a_tile = nullptr, *host_b_tile = nullptr;
@@ -583,7 +608,7 @@ double cuda_chart_layer(int part, const std::vector<ChartMode> &modes, const Cha
     shell.invalid.reserve(1);
     CHECK(cudaMemset(shell.invalid.p, 0, sizeof(int)));
     if (factored) {
-        polar.advance(s, p, layer, vr);
+        polar.advance(s, p, layer, vr, stream, rescale_tile);
     } else for (int first = 0; first < n; first += width) {
         const int cols = std::min(width, n-first);
         const unsigned blocks = chart_blocks(size_t(n)*cols);
@@ -621,6 +646,7 @@ double cuda_chart_layer(int part, const std::vector<ChartMode> &modes, const Cha
 }
 void cuda_chart_snapshot(int part, std::vector<float> &regular, std::vector<float> &irregular) {
     // Intermediate saves only read the chart and never perturb the layer recurrence.
+    chart_storage().flush_regular();
     auto &p = chart_storage().part[part];
     const size_t nn = size_t(p.n) * p.n;
     if (p.spill()) {
@@ -640,6 +666,8 @@ double cuda_chart_matrix(int part, const std::vector<ChartMode> &modes, std::vec
     auto &p = s.part[part];
     const int n = p.n;
     const size_t nn = size_t(n) * n;
+    s.flush_regular();
+    s.transfers.release();
     chart_modes(s, p, modes);
     const double spread = chart_orthonormalize(s, p);
     // Free the layer buffers: the two complex matrices need their room.
