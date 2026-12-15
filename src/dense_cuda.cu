@@ -554,16 +554,18 @@ void tiled_shell(ShellStorage &s, Matrix &t, const std::vector<ShellMode> &modes
     s.feedback.release();
 }
 } // namespace
-void cuda_prepare_angular(const std::vector<double> &x, int order, int sector, int rows, bool first_layer) {
+void cuda_prepare_angular(const std::vector<double> &x, int order, int sector, int rows, bool first_layer, int mmax) {
     auto &s = shell_storage();
     const int half = int(x.size())/2;
     if (first_layer) {
         std::vector<int> offsets(order+1);
         int count = 0;
         for (int l = 1; l <= order; ++l) {
-            offsets[l] = count;
-            const int first_m = -l+(sector+l)%6;
-            if (first_m <= l) count += (l-first_m)/6+1;
+            const int limit = mmax ? std::min(l, mmax) : l;
+            const int first_m = -limit + (sector+limit)%6;
+            // angular_grid indexes relative to the first m of the full degree.
+            offsets[l] = count + (-l + (sector+l)%6 - first_m)/6;
+            if (first_m <= limit) count += (limit-first_m)/6+1;
         }
         if (count != rows) throw std::runtime_error("inconsistent angular mode ordering");
         upload_array(s.first_row, offsets);
@@ -574,9 +576,10 @@ void cuda_prepare_angular(const std::vector<double> &x, int order, int sector, i
     s.tau.reserve(length);
     s.nodes.reserve(half);
     CHECK(cudaMemcpy(s.nodes.p, x.data(), half*sizeof(double), cudaMemcpyHostToDevice));
-    const int m0 = -order+(sector+order)%6;
-    if (m0 > order) return;
-    angular_grid<<<dim3((half+63)/64,(order-m0)/6+1),64>>>(s.nodes.p, s.first_row.p, order, sector, half,
+    const int limit = mmax ? std::min(order, mmax) : order;
+    const int m0 = -limit+(sector+limit)%6;
+    if (m0 > limit) return;
+    angular_grid<<<dim3((half+63)/64,(limit-m0)/6+1),64>>>(s.nodes.p, s.first_row.p, order, sector, half,
                                                            m0, s.angular.p, s.pi.p, s.tau.p);
     CHECK(cudaGetLastError());
 }

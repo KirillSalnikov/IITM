@@ -20,7 +20,9 @@ enddo
 ! vcfunc couples degrees at most n and n/2 in the SO(3) contraction.
 ! Entries beyond their largest seed (2*(n+n/2)+1) are never read.
 ! Filling the far unused corner overflows binary64 above particle order 256.
-last_sum=3*n+2
+! The matched recurrence at n>512 does not use large binomial seeds.
+! Keep only bounded entries, including the rotation diagonal.
+last_sum=merge(2*n,3*n+2,n>512)
 bcof(0,0)=1d0
 do i=0,nbc-1
  do j=i+1,min(nbc,last_sum-i)

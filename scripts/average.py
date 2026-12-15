@@ -10,6 +10,15 @@ from pathlib import Path
 import numpy as np
 
 
+def bullet_limit(tag):
+    if not tag.startswith(("IITMBC", "IITMBT")):
+        return 0
+    limit = int(tag[6:])
+    if not 3 <= limit <= 440 or tag[6:] != str(limit):
+        raise ValueError(f"Invalid restricted bullet header {tag}")
+    return limit
+
+
 def blocks(folder):
     if (folder / "mesh.json").exists():
         from mesh_run import mesh_blocks
@@ -17,7 +26,9 @@ def blocks(folder):
         return
     seen = None
     with (folder / "s0p0.bin").open("rb") as stream:
-        both = stream.readline().split()[0] == b"IITMBUL3"
+        tag = stream.readline().split()[0].decode()
+        mcap = bullet_limit(tag)
+        both = bool(mcap) or tag in ("IITMBUL3", "IITMBUL4")
     for s in range(4):
         for p in range(1 if both else 2):
             path = folder / f"s{s}p{p}.bin"
@@ -28,7 +39,8 @@ def blocks(folder):
             magic, ka, index, aspect, L, nr, nt, sector, parity, n = h
             L, nr, n = map(int, (L, nr, n))
             if (
-                magic not in ("IITMHEX1", "IITMHEX2", "IITMHEX3", "IITMHEX4", "IITMHEX5", "IITMDRX3", "IITMBUL3", "IITMFAC1", "IITMFAC2")
+                (not mcap and magic not in ("IITMHEX1", "IITMHEX2", "IITMHEX3", "IITMHEX4", "IITMHEX5", "IITMHEX6", "IITMDRX3", "IITMBUL3", "IITMBUL4", "IITMFAC1", "IITMFAC2"))
+                or magic != tag
                 or (int(sector), int(parity), done) != (s, p, nr)
                 or (seen and seen != h[:7])
             ):
@@ -39,7 +51,7 @@ def blocks(folder):
                     (l, m, pol)
                     for l in range(1, L + 1)
                     for m in range(-l, l + 1)
-                    if m % 6 == s
+                    if m % 6 == s and (not mcap or abs(m) <= mcap)
                     for pol in ((0, 1) if both else ((l+m+p)%2,))
                 ],
                 int,
@@ -68,6 +80,11 @@ def supports_native_blocks(binary):
     return result.returncode == 0 and "iitm_blocks 1" in result.stdout.splitlines()
 
 
+def supports_c6v_pairs(binary):
+    result = subprocess.run([binary, "--workspace"], capture_output=True, text=True, check=True)
+    return "iitm_c6v_pairs 1" in result.stdout.splitlines()
+
+
 def native_order_limit(binary):
     result = subprocess.run([binary, "--workspace"], capture_output=True, text=True, check=True)
     for line in result.stdout.splitlines():
@@ -76,14 +93,16 @@ def native_order_limit(binary):
     return 256
 
 
-def check_native_order(order, binary):
+def check_native_order(order, binary, *, both=False):
     if order <= 256:
         return
     limit = native_order_limit(binary)
     if order > limit:
         raise ValueError(f"Native analytic order {order} exceeds this binary's limit {limit}")
     from refinement import available_ram, so3_ram
-    required = so3_ram(order, native=True, single_incident=True)
+    if both and not supports_c6v_pairs(binary):
+        raise ValueError("Rebuild compact_so3 for native C6v orders above 256")
+    required = so3_ram(order, native=True, single_incident=not both, vertical_pairs=both)
     available = available_ram()
     if available and required > available:
         raise MemoryError(f"Analytic order {order} needs approximately {required/2**30:.1f} GiB; "
@@ -97,10 +116,17 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
         cyclic = info["shape"]["cyclic"] if info else 6
         native = info is None and supports_native_blocks(binary)
         layout = "iitm-blocks" if native else "compact"
+        mcap = 0
         if native:
             with (folder / "s0p0.bin").open("rb") as f:
-                if f.readline().split()[0] == b"IITMBUL3":
-                    layout = "iitm-c6v"
+                tag = f.readline().split()[0].decode()
+                mcap = bullet_limit(tag)
+                if mcap:
+                    caps = subprocess.check_output([binary, "--workspace"], text=True).splitlines()
+                    if "iitm_c6v_restricted 440 8" not in caps:
+                        raise ValueError("Rebuild compact_so3 for the restricted bullet basis")
+                if mcap or tag in ("IITMBUL3", "IITMBUL4"):
+                    layout = "iitm-c6v-pairs" if supports_c6v_pairs(binary) else "iitm-c6v"
         absorbing = False
         if diagnostics is not None:
             if info:
@@ -118,7 +144,15 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
             if L > 256 and checked_order != L:
                 if not native:
                     raise ValueError("Analytic orders above 256 require native IITM hexagonal blocks")
-                check_native_order(L, binary)
+                if mcap:
+                    from refinement import available_ram, restricted_ram
+                    if L > 440 or (L > 300 and mcap > 178):
+                        raise ValueError("Unsupported restricted analytic order")
+                    required, available = restricted_ram(L, mcap), available_ram()
+                    if available and required > available:
+                        raise MemoryError(f"Restricted SO3 needs {required/2**30:.1f} GiB, available {available/2**30:.1f} GiB")
+                else:
+                    check_native_order(L, binary, both=layout.startswith("iitm-c6v"))
                 checked_order = L
             if mirrored and native:
                 continue
@@ -175,6 +209,7 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
                 tmp / "mueller.bin",
                 str(cyclic),
                 layout,
+                *([str(mcap)] if mcap else []),
             ],
             env=env,
             check=True,

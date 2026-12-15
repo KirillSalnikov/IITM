@@ -1,6 +1,16 @@
 #pragma once
 #include <map>
 #include "chart_cuda.hpp"
+#include "chart_policy.hpp"
+#ifdef IITM_CPU_CHART
+#include "chart_cpu.hpp"
+#else
+namespace chart_backend {
+constexpr auto upload = cuda_chart_upload;
+constexpr auto condition = cuda_chart_condition;
+constexpr auto snapshot = cuda_chart_snapshot;
+}
+#endif
 // Largest violation of energy conservation over the incident columns.
 double lossless_defect(const Matrix &t) {
     const int n = t.n;
@@ -45,7 +55,7 @@ struct DeviceChart {
             return 1.;
         return std::ldexp(1., std::ilogb(std::sqrt(irregular / regular)));
     }
-    std::vector<ChartMode> modes(const Basis &b, bool rescale) {
+    std::vector<ChartMode> modes(const Basis &b, bool rescale, const Geometry *geometry = nullptr, double dr = 0.) {
         const int n = order.size();
         std::vector<ChartMode> out(n);
         for (int d = 0; d < n; ++d) {
@@ -72,7 +82,7 @@ struct DeviceChart {
             o.jr = v.pol ? float(w.j[1] * s) : 0.f;
             o.yr = v.pol ? float(w.h[1].imag() / s) : 0.f;
             o.c = v.pol ? float(.5 * (w.j[0] * w.h[1].imag() - w.h[0].imag() * w.j[1])) : 0.f;
-            o.norm = std::sqrt((2. * v.l + 1) / (2. * v.l * (v.l + 1)));
+            o.norm = geometry ? geometry->mode_norm(v, radius, dr) : 1.;
             o.momentum = std::sqrt(double(v.l) * (v.l + 1));
             o.weight = float((1. / s) / s);
         }
@@ -118,7 +128,7 @@ struct DeviceChart {
                 regular[size_t(j) * n + d] = float(chart.regular(order[d], j));
                 irregular[size_t(j) * n + d] = float(chart.irregular(order[d], j));
             }
-        cuda_chart_upload(part, n, q, regular, irregular, same_m_pairs(b));
+        chart_backend::upload(part, n, q, regular, irregular, same_m_pairs(b));
         active = true;
         marched = 0;
     }
@@ -158,7 +168,7 @@ struct DeviceChart {
                     }
                 }
             }
-            cuda_chart_condition(n, chart.regular.data, chart.irregular.data);
+            chart_backend::condition(n, chart.regular.data, chart.irregular.data);
             std::clog << "chart conditioned in FP64 for part " << part << '\n';
         }
         upload(chart, b);
@@ -167,21 +177,37 @@ struct DeviceChart {
     // interval adapts to the measured conditioning: thick layers or strongly
     // evanescent modes can make the FP32 Gram matrix indefinite within a few layers.
     int since = 0, interval = 0;
-    void layer(const Basis &b, const Geometry &g, const std::vector<double> &f, int half, double r, double dr,
-               bool new_weights, int ortho_every) {
+    void layer(const Basis &b, const Geometry &g, const std::vector<double> &f, const Angular &angular, double r, double dr,
+               bool new_weights, int ortho_every, bool adaptive, bool check_no_pivot) {
         waves = modal_waves(b.ms, r);
         radius = r;
+        const int half = angular.half;
         const auto support = harmonic_support(f, half);
+        const int limit = adaptive ? chart_interval_limit(ortho_every, b.ms.back().l, r, dr, g.index)
+                                   : ortho_every;
         if (!interval)
-            interval = ortho_every;
-        const bool orthonormalize = marched == 0 || since >= interval;
+            interval = adaptive ? std::min(4, limit) : limit;
+        const bool orthonormalize = marched == 0 || since >= std::min(interval, limit);
         ChartLayer layer{b.eigen, half, support.first, support.second,
                          dr * r * r * (g.index * g.index - 1.) * 6. / M_PI, 1. / (g.index * g.index),
-                         new_weights, orthonormalize};
-        const double ratio = cuda_chart_layer(part, modes(b, true), layer, f);
+                         new_weights, orthonormalize, check_no_pivot};
+#ifdef IITM_CPU_CHART
+        const double ratio = chart_backend::layer(part, modes(b, true, &g, dr), layer, f,
+                                                  b, order, angular, g, r, dr);
+#else
+        const double ratio = cuda_chart_layer(part, modes(b, true, &g, dr), layer, f);
+#endif
         if (orthonormalize) {
             // The Cholesky pivot spread is a conditioning indicator, not a condition number.
-            if (ratio > 64. && interval > 1)
+            if (adaptive) {
+                if (b.polarizations == 2 && (!std::isfinite(ratio) || ratio < 1. || ratio > 32.))
+                    throw std::runtime_error("unstable bullet chart Gram pivots");
+                // After a packet restart the previous interval is unknown.
+                // The first mandatory factorization reconditions the basis.
+                // Start at most four layers apart, subject to the radial bound.
+                const bool fresh = b.polarizations == 2 && interval == 1 && marched <= 1;
+                interval = next_chart_interval(fresh && ratio <= 3.5 ? 2 : interval, limit, ratio);
+            } else if (ratio > 64. && interval > 1)
                 interval /= 2;
             else if (ratio < 8. && interval < ortho_every)
                 interval = std::min(ortho_every, interval * 2);
@@ -198,7 +224,7 @@ struct DeviceChart {
     // Portable T checkpoints keep the original IITMCH1 layout.
     void write_state(std::ostream &out, bool intermediate) {
         std::vector<float> regular, irregular;
-        cuda_chart_snapshot(part, regular, irregular);
+        chart_backend::snapshot(part, regular, irregular);
         out << order.size() << '\n';
         if (intermediate)
             out << marched << ' ' << since << ' ' << interval << '\n';
@@ -247,7 +273,7 @@ struct DeviceChart {
         set_order(b);
         scale = std::move(saved_scale);
         adopt.clear();
-        cuda_chart_upload(part, int(n), q, regular, irregular, same_m_pairs(b));
+        chart_backend::upload(part, int(n), q, regular, irregular, same_m_pairs(b));
         active = true;
         marched = steps;
         since = elapsed;
@@ -286,6 +312,12 @@ struct DeviceChart {
             fs::file_size(path) != size_t(in.tellg()) + size_t(n_old) * sizeof(double) +
                                          2 * size_t(n_old) * n_old * sizeof(float))
             return false;
+        return promote_rows(in, old_order, n_old, b);
+    }
+    bool promote_rows(std::istream &in, int old_order, int n_old, const Basis &b) {
+        const int n = int(b.ms.size());
+        if (n_old < 1 || n_old >= n)
+            return false;
         // Degree-first ordering: the old basis is the prefix of modes with l <= old order.
         for (int i = 0; i < n; ++i)
             if ((b.ms[i].l <= old_order) != (i < n_old))
@@ -316,29 +348,39 @@ struct DeviceChart {
                 regular[size_t(j) * n + new_row[i]] = old_regular[size_t(j) * n_old + old_row[i]];
                 irregular[size_t(j) * n + new_row[i]] = old_irregular[size_t(j) * n_old + old_row[i]];
             }
+        std::vector<float>().swap(old_regular);
+        std::vector<float>().swap(old_irregular);
         adopt.assign(n, 0);
         for (int k = n_old; k < n; ++k) {
             regular[size_t(k) * n + new_row[k]] = 1.f;
             adopt[k] = 1;
         }
-        cuda_chart_upload(part, n, q, regular, irregular, same_m_pairs(b));
+        chart_backend::upload(part, n, q, regular, irregular, same_m_pairs(b));
         active = true;
         marched = 0; // orthonormalize once with the added columns
         since = 0;
         interval = 1;
         return true;
     }
-    void finish(Matrix &t, const Basis &b, bool fp64) {
+    void finish(Matrix &t, const Basis &b, bool fp64, int output_degree = 0) {
         const int n = order.size();
         std::vector<float> y;
-        t.n = n;
-        t.a.assign(size_t(n) * n, Z());
+        // The inverse is over the complete internal space. Project only
+        // after solving, in the original degree-first row/column order.
+        const int keep = !output_degree ? n : int(std::count_if(b.ms.begin(), b.ms.end(),
+            [output_degree](const Mode &v) { return v.l <= output_degree; }));
+        t.n = keep;
+        t.a.assign(size_t(keep) * keep, Z());
+#ifdef IITM_CPU_CHART
+        chart_backend::finish(part, t, b, order, scale);
+#else
         const Z I(0, 1);
         auto unpack = [&](int first, int count, auto read) {
 #pragma omp parallel for schedule(static)
             for (int e = 0; e < n; ++e)
                 for (int d = first; d < first + count; ++d) {
                     const int i = order[d], j = order[e];
+                    if (i >= keep || j >= keep) continue;
                     const Z v = read(size_t(d - first) * n + e);
                     const Z pi = b.ms[i].pol ? I : Z(1), pj = b.ms[j].pol ? I : Z(1);
                     t(i, j) = (pi * v * std::conj(pj) / scale[i]) / scale[j];
@@ -349,8 +391,14 @@ struct DeviceChart {
             sink = [&](int first, int count, const Z *tile) {
                 unpack(first, count, [&](size_t i) { return tile[i]; });
             };
-        spread = std::max(spread, cuda_chart_matrix(part, modes(b, false), y, sink));
-        if (!fp64)
+        ChartSink32 sink32;
+        if (!fp64 && output_degree)
+            sink32 = [&](int first, int count, const float *tile) {
+                unpack(first, count, [&](size_t i) { return Z(tile[2*i],tile[2*i+1]); });
+            };
+        spread = std::max(spread, cuda_chart_matrix(part, modes(b, false), y, sink, sink32));
+        if (!fp64 && !sink32)
             unpack(0, n, [&](size_t i) { return Z(y[2 * i], y[2 * i + 1]); });
+#endif
     }
 };

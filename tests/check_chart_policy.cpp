@@ -1,0 +1,18 @@
+#include "../src/chart_policy.hpp"
+#include <cassert>
+#include <limits>
+
+int main() {
+    // At fixed L a thin layer at a larger radius allows a longer interval.
+    assert(chart_interval_limit(12, 300, 143.13, .1203, 1.3116) == 9);
+    assert(chart_interval_limit(12, 368, 261., .1203, 1.3116) == 12);
+    assert(chart_interval_limit(8, 368, 261., .1203, 1.3116) == 8);
+    assert(chart_interval_limit(12, 300, 1., 1., 1.3116) == 1);
+    assert(chart_interval_limit(12, 12, 30., .5, 1.) == 12);
+    assert(next_chart_interval(4, 12, 2.) == 8);
+    assert(next_chart_interval(8, 12, 2.) == 12);
+    assert(next_chart_interval(12, 9, 4.) == 9);
+    assert(next_chart_interval(12, 12, 9.) == 6);
+    assert(next_chart_interval(1, 12, 9.) == 1);
+    assert(next_chart_interval(12, 12, std::numeric_limits<double>::quiet_NaN()) == 1);
+}

@@ -26,10 +26,11 @@ struct ChartLayer {
     double material, inv_eps;    // dr r^2 (eps-1) 6/pi and 1/eps
     bool new_weights;            // upload the Fourier weights of this layer
     bool orthonormalize;         // re-orthonormalize before the layer
+    bool check_no_pivot;         // skip pivot search only for a verified dominant radial system
 };
 // part selects one of two charts (the two mirror eigenbases of sectors 0 and 3).
-void cuda_chart_upload(int part, int n, int q, const std::vector<float> &regular,
-                       const std::vector<float> &irregular, const std::vector<int> &same_m_pairs);
+void cuda_chart_upload(int part, int n, int q, std::vector<float> &regular,
+                       std::vector<float> &irregular, const std::vector<int> &same_m_pairs);
 // Returns the ratio of the largest to the smallest Cholesky pivot when the
 // layer re-orthonormalized the chart, otherwise 0.
 double cuda_chart_layer(int part, const std::vector<ChartMode> &modes, const ChartLayer &layer,
@@ -41,7 +42,8 @@ void cuda_chart_snapshot(int part, std::vector<float> &regular, std::vector<floa
 // transposed and in FP32: y[e + n d] = Y(d, e). The device chart stays valid.
 // An optional sink receives completed FP64 columns of the transpose in bounded tiles.
 using ChartSink = std::function<void(int first, int count, const std::complex<double> *tile)>;
+using ChartSink32 = std::function<void(int first, int count, const float *tile)>;
 double cuda_chart_matrix(int part, const std::vector<ChartMode> &modes, std::vector<float> &y,
-                         const ChartSink &sink = {});
+                         const ChartSink &sink = {}, const ChartSink32 &sink32 = {});
 // One-time conditioning for a dense, lossless FP64 checkpoint without a saved chart.
 void cuda_chart_condition(int n, std::vector<double> &regular, std::vector<double> &irregular);

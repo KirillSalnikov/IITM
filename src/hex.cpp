@@ -17,12 +17,22 @@
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 #include "hex_profile.hpp"
+#include "radial_dispersion.hpp"
 struct Geometry {
     double side, apothem, halfheight, index;
     double kappa = 0.;
     bool face_normal = false;
     int polar_nodes = 0;
     HexProfile profile;
+    bool dispersion = false;
+
+    double mode_norm(const Mode &v, double r, double h) const {
+        const double ll = double(v.l) * (v.l + 1);
+        const double norm = std::sqrt((2. * v.l + 1) / (2. * ll));
+        if (!dispersion)
+            return norm;
+        return norm * std::sqrt(radial_phase_weight(v.pol, index * index, ll / (r * r), h));
+    }
     double radius(double z) const {
         return profile.knots.empty() ? (std::abs(z)<=halfheight ? side : 0.) : profile.side(z);
     }
@@ -152,7 +162,9 @@ struct FrozenPolar {
 Grid polar_grid(const Geometry &g, double r, int nt, const FrozenPolar &frozen) {
     auto cuts = polar_cuts(g, r);
     const int nodes = g.profile.asymmetric ? nt : nt/2;
-    auto half = g.face_normal ? normal_polar_panels(nt / 2, cuts) :
+    // A long C6v bullet occupies narrow polar caps on its outer shells.
+    // Allocate by theta so that these caps still resolve the high degrees.
+    auto half = (g.face_normal || g.profile.asymmetric) ? normal_polar_panels(nodes, cuts) :
                 frozen.radii.empty() ? panels(nodes, cuts, true) : panels(nodes, cuts, true, false, frozen.at(r));
     // Keep the original panel abscissae and weights. Outside the prism all
     // material Fourier coefficients vanish, for every pair of modes.
@@ -385,7 +397,7 @@ void material_rows(const Basis &bset, const Angular &a, const std::vector<double
 
 #include "standing.hpp"
 #include "prism_normal.hpp"
-#ifdef WITH_CUDA
+#if defined(WITH_CUDA) || defined(IITM_CPU_CHART)
 #include "chart_host.hpp"
 #endif
 
@@ -468,8 +480,7 @@ bool layer(Matrix &T, Basis &bset, const Geometry &g, const Grid &theta, const A
     auto waves = modal_waves(ms, r);
     std::vector<double> norm(n);
     for (int i = 0; i < n; i++) {
-        int l = ms[i].l;
-        norm[i] = std::sqrt((2. * l + 1) / (2. * l * (l + 1)));
+        norm[i] = g.mode_norm(ms[i], r, dr);
     }
 #ifdef WITH_CUDA
     if (gpu && std::getenv("IITM_FAST_LAYERS") && !std::getenv("IITM_CUDA_REFERENCE")) {
@@ -565,7 +576,7 @@ struct FileLock {
 int main(int argc, char **argv) try {
     if (argc != 12 && argc != 13)
         throw std::runtime_error(
-            "usage: ka index aspect L Nr Ntheta sector parity cpu|cuda folder stop_after_layer [fitted|midpoint]");
+            "usage: ka index aspect L Nr Ntheta sector parity cpu|cuda folder stop_after_layer [fitted|midpoint|dispersion]");
     double ka = std::stod(argv[1]), aspect = std::stod(argv[3]);
     const Z ri = material_index(argv[2]);
     if (ri.imag() && std::getenv("IITM_FAST_LAYERS"))
@@ -573,7 +584,7 @@ int main(int argc, char **argv) try {
     int L = std::stoi(argv[4]), nr = std::stoi(argv[5]), nt = std::stoi(argv[6]);
     int sector = std::stoi(argv[7]), parity = std::stoi(argv[8]), stop = std::stoi(argv[11]);
     std::string backend = argv[9];
-    if (!(ka > 0 && aspect > 0 && std::isfinite(ka + aspect)) || L < 1 || L > 384 || nr < 1 ||
+    if (!(ka > 0 && aspect > 0 && std::isfinite(ka + aspect)) || L < 1 || L > 540 || nr < 1 ||
         nt < 2 || nt % 2 || sector < 0 || sector > 5 || parity < 0 || parity > 1 ||
         (backend != "cpu" && backend != "cuda") || stop < 1)
         throw std::runtime_error("invalid parameters");
@@ -588,7 +599,8 @@ int main(int argc, char **argv) try {
     if (face_normal && !ri.imag())
         throw std::invalid_argument("face-normal layers require a passive absorbing index");
     bool fitted = argc == 13;
-    const bool midpoint = fitted && std::string(argv[12]) == "midpoint";
+    const bool dispersion = fitted && std::string(argv[12]) == "dispersion";
+    const bool midpoint = dispersion || (fitted && std::string(argv[12]) == "midpoint");
     if (midpoint && (face_normal || ri.imag()))
         throw std::invalid_argument("midpoint radial panels require a lossless radial column");
     if (fitted && !midpoint && std::string(argv[12]) != "fitted")
@@ -598,6 +610,8 @@ int main(int argc, char **argv) try {
     const bool bullet = shape == "bullet";
     const char *polar_setting = std::getenv("IITM_POLAR_FROZEN");
     const bool frozen = polar_setting && std::string(polar_setting) == "1";
+    if (dispersion && (shape != "prism" || frozen || ri.real() <= 1.))
+        throw std::invalid_argument("dispersion requires a lossless prism, index > 1 and ordinary polar panels");
     if (frozen && (shape != "prism" || !midpoint || aspect < 1.))
         throw std::invalid_argument("frozen polar counts require a lossless midpoint prism with aspect >= 1");
     const char *nested_setting = std::getenv("IITM_RADIAL_NESTED");
@@ -609,7 +623,32 @@ int main(int argc, char **argv) try {
         throw std::invalid_argument("hexagonal profiles require midpoint panels");
     if (bullet && (parity != 0 || aspect < 1./std::sqrt(3.)))
         throw std::invalid_argument("bullet needs parity slot 0 and body height >= half the diameter");
+    const char *cap_setting = std::getenv("IITM_BULLET_MMAX");
+    int mmax = cap_setting ? std::stoi(cap_setting) : 0;
+    if (cap_setting && (!bullet || mmax < 3 || mmax > 440 || std::to_string(mmax) != cap_setting))
+        throw std::invalid_argument("IITM_BULLET_MMAX requires a bullet and an integer in [3,440]");
+    if (L > 384 && (!mmax || mmax > 178))
+        throw std::invalid_argument("orders above 384 require a restricted bullet basis");
+    const char *projection = std::getenv("IITM_CHART_PROJECT");
+    const int output_degree = projection ? std::stoi(projection) : 0;
+#ifdef IITM_CPU_CHART
+    constexpr bool cpu_chart = true;
+    if (!bullet || backend != "cpu" || !projection || ri.imag() || face_normal ||
+        std::getenv("IITM_FULL_Q") || std::getenv("IITM_COMPLEX_ACTION"))
+        throw std::invalid_argument("CPU chart requires a lossless projected bullet and the standard radial update");
+#else
+    constexpr bool cpu_chart = false;
+#endif
+    if (projection && (!mmax || (!cpu_chart && backend != "cuda") || output_degree < 3 || output_degree > 440 ||
+                       (stop >= nr && output_degree > L)))
+        throw std::invalid_argument("IITM_CHART_PROJECT requires a restricted chart bullet and a valid output order");
+    if (L>440 && !projection)
+        throw std::invalid_argument("orders above 440 require projected output");
     auto unique = modes(L, sector, parity);
+    if (mmax)
+        unique.erase(std::remove_if(unique.begin(),unique.end(),[mmax](const auto &v){
+            return std::abs(v.m)>mmax;
+        }),unique.end());
     auto ms = unique;
     if (bullet) {
         ms.clear();
@@ -626,10 +665,15 @@ int main(int argc, char **argv) try {
     const std::string id = "s" + std::to_string(sector) + "p" + std::to_string(parity);
     FileLock lock(dir / (id + ".lock"));
     std::ostringstream key;
-    key << std::setprecision(17) << (bullet ? "IITMBUL" : shape=="droxtal" ? "IITMDRX" : face_normal ? "IITMFAC" : "IITMHEX") << (nested ? "5 " : frozen ? "4 " : midpoint ? "3 " : fitted ? "2 " : "1 ") << ka << ' ' << index_token(ri) << ' ' << aspect
+    key << std::setprecision(17);
+    if (mmax) key << "IITMBT" << mmax << ' ';
+    else if (bullet) key << "IITMBUL4 ";
+    else key << (shape=="droxtal" ? "IITMDRX" : face_normal ? "IITMFAC" : "IITMHEX") << (dispersion ? "6 " : nested ? "5 " : frozen ? "4 " : midpoint ? "3 " : fitted ? "2 " : "1 ");
+    key << ka << ' ' << index_token(ri) << ' ' << aspect
         << ' ' << L << ' ' << nr << ' ' << nt << ' ' << sector << ' ' << parity << ' ' << n;
     double flat = ka * std::cbrt(4 * M_PI / (3 * (std::sqrt(3.) / 2) * aspect));
     Geometry g{flat / std::sqrt(3.), flat / 2, flat * aspect / 2, ri.real(), ri.imag(), face_normal, nt};
+    g.dispersion = dispersion;
     double rmin = std::min(g.halfheight, g.apothem);
     Grid radii, theta;
     if (shape!="prism") {
@@ -673,6 +717,8 @@ int main(int argc, char **argv) try {
     // Validate the portable checkpoint first, but delay the large allocation.
     // A compatible native CPU/GPU snapshot already contains the evolving basis.
     std::ifstream input;
+    if (projection && fs::exists(file))
+        throw std::runtime_error("projected output already exists " + file.string());
     if (fs::exists(file)) {
         input.open(file, std::ios::binary);
         std::string header, line;
@@ -685,7 +731,7 @@ int main(int argc, char **argv) try {
     auto first = basis(ms, split ? 1 : 0, bullet ? 2 : 1), second = split ? basis(ms, -1, bullet ? 2 : 1) : Basis{};
     Matrix T(n, 0), plus(split ? int(first.ms.size()) : 0, 0), minus(int(second.ms.size()), 0);
     bool restored = false;
-    const bool standing = backend == "cpu" && std::getenv("IITM_FAST_LAYERS") &&
+    const bool standing = !cpu_chart && backend == "cpu" && std::getenv("IITM_FAST_LAYERS") &&
                           !std::getenv("IITM_FULL_Q") && !std::getenv("IITM_COMPLEX_ACTION");
     StandingBlock first_chart, second_chart;
     const char *period = std::getenv("IITM_CHECKPOINT_EVERY");
@@ -712,16 +758,32 @@ int main(int argc, char **argv) try {
     // this extra allocation; larger mirror pairs use the host-backed path.
     const bool resident = !std::getenv("IITM_CUDA_HOST_MATRIX") &&
                           (!split || std::max(plus.n, minus.n) <= 4096);
-#ifdef WITH_CUDA
+#if defined(WITH_CUDA) || defined(IITM_CPU_CHART)
     // Lossless radial layers can march in a real chart that stays on the device.
     const char *chart_option = std::getenv("IITM_CUDA_CHART");
-    bool chart_mode = device_angles && chart_option && std::string(chart_option) == "1" &&
+    bool chart_mode = cpu_chart || (device_angles && chart_option && std::string(chart_option) == "1" &&
                       !std::getenv("IITM_CUDA_CHART_OFF") && !face_normal && !ri.imag() &&
-                      !std::getenv("IITM_FULL_Q") && !std::getenv("IITM_COMPLEX_ACTION");
+                      !std::getenv("IITM_FULL_Q") && !std::getenv("IITM_COMPLEX_ACTION"));
     if (bullet && backend=="cuda" && !chart_mode)
         throw std::invalid_argument("CUDA bullet requires fast chart layers");
     const bool require_chart = bullet || (std::getenv("IITM_CHART_REQUIRED") && chart_mode);
-    const int chart_ortho = std::getenv("IITM_CHART_ORTHO") ? std::stoi(std::getenv("IITM_CHART_ORTHO")) : 4;
+    const bool unsplit = chart_mode && shape == "prism" && (sector == 1 || sector == 2);
+    // A projected packet retains both real bases. Its restart always
+    // reconditions them before advancing, independently of the old cadence.
+    const bool projected_bullet = chart_mode && bullet && projection;
+    const char *cadence = projected_bullet ? std::getenv("IITM_BULLET_ORTHO") :
+                          unsplit ? std::getenv("IITM_UNSPLIT_ORTHO") : nullptr;
+    const int adaptive_cap = cadence ? std::stoi(cadence) : 0;
+    if (adaptive_cap < 0 || adaptive_cap > 16)
+        throw std::invalid_argument(projected_bullet ? "IITM_BULLET_ORTHO must be between 0 and 16" :
+                                                        "IITM_UNSPLIT_ORTHO must be between 0 and 16");
+    const bool adaptive = adaptive_cap != 0;
+    const char *nopiv = unsplit ? std::getenv("IITM_RADIAL_NOPIVOT") : nullptr;
+    const bool check_no_pivot = nopiv && std::string(nopiv) == "1";
+    const char *fixed = std::getenv("IITM_CHART_ORTHO");
+    int chart_ortho = fixed ? std::stoi(fixed) : 4;
+    if (adaptive)
+        chart_ortho = fixed ? std::min(chart_ortho, adaptive_cap) : adaptive_cap;
     if (chart_ortho < 1)
         throw std::invalid_argument("IITM_CHART_ORTHO must be positive");
     DeviceChart charts[2];
@@ -748,8 +810,63 @@ int main(int argc, char **argv) try {
     const fs::path snapshot = dir / (id + ".chart-step");
     const fs::path snapshot_temp = snapshot.string() + ".tmp";
     auto snapshot_key = [&]() {
-        return "IITMSTEP1 " + chart_key(0) + " " + std::to_string(split) + " " + std::to_string(chart_ortho);
+        std::string signature = "IITMSTEP1 " + chart_key(0) + " " + std::to_string(split) + " " + std::to_string(chart_ortho);
+        if (adaptive)
+            signature += " adaptive1";
+        if (check_no_pivot)
+            signature += " dominance1";
+        return signature;
     };
+    // A projected run keeps the two real standing-wave matrices together
+    // in one atomic checkpoint. Intermediate layers never go through a
+    // truncated T-matrix, including at a change of spherical order.
+    const fs::path state_file = dir / (id + ".state");
+    if (projection) {
+        if (!chart_mode || finish != "fp32" || checkpoint_every != nr || chart_save)
+            throw std::invalid_argument("projected output requires one FP32 checkpoint per chart packet");
+        auto source = state_file;
+        const char *from = std::getenv("IITM_CHART_FROM");
+        if (!fs::exists(source) && from)
+            source = fs::path(from) / (id + ".state");
+        if (fs::exists(source)) {
+            std::ifstream in(source, std::ios::binary);
+            std::string header, line;
+            if (!std::getline(in,header) || !std::getline(in,line))
+                throw std::runtime_error("missing chart state header");
+            done = std::stoi(line);
+            std::istringstream prev(header), cur(key.str());
+            std::string old, now;
+            int old_l=0, old_n=0;
+            for (int k=0; k<10; ++k) {
+                if (!(prev>>old) || !(cur>>now) || (k!=4 && k!=9 && old!=now))
+                    throw std::runtime_error("incompatible projected checkpoint " + source.string());
+                if (k==4) old_l=std::stoi(old);
+                if (k==9) old_n=std::stoi(old);
+            }
+            if (done<=0 || done>=std::min(nr,stop) || line!=std::to_string(done) ||
+                old_l<1 || old_l>L || (prev>>old) || (old_l==L && header!=key.str()))
+                throw std::runtime_error("wrong checkpoint stage");
+            int total=0;
+            auto load_part = [&](int slot, const Basis &basis) {
+                if (old_l==L) {
+                    total+=int(basis.ms.size());
+                    return charts[slot].read_state(in,basis,false);
+                }
+                std::string count;
+                if (!std::getline(in,count)) return false;
+                const int size=std::stoi(count);
+                if (size<=0 || size>int(basis.ms.size())) return false;
+                total+=size;
+                return charts[slot].promote_rows(in,old_l,size,basis);
+            };
+            if (!load_part(0,first) || (split && !load_part(1,second)) || total!=old_n || in.peek()!=EOF)
+                throw std::runtime_error("invalid projected checkpoint " + source.string());
+            restored=true;
+            std::clog << "chart continued at layer " << done << " from order " << old_l << '\n';
+        } else if (from) {
+            throw std::runtime_error("missing previous chart state");
+        }
+    }
     if (chart_mode && chart_save && done < std::min(nr, stop)) {
         std::ifstream in(snapshot, std::ios::binary);
         std::string header, layer;
@@ -825,7 +942,7 @@ int main(int argc, char **argv) try {
     }
     if (input.is_open())
         input.close();
-#ifdef WITH_CUDA
+#if defined(WITH_CUDA) || defined(IITM_CPU_CHART)
     if (chart_mode && !restored && done < std::min(nr, stop)) {
         // A real chart represents an energy-conserving T-matrix only.
         const double defect = split ? std::max(lossless_defect(plus), lossless_defect(minus)) : lossless_defect(T);
@@ -849,12 +966,12 @@ int main(int argc, char **argv) try {
         if (device_angles) {
             tab.half = int(theta.x.size()) / 2;
             if (fitted || rad == done)
-                cuda_prepare_angular(theta.x, L, sector, int(unique.size()), rad == done);
+                cuda_prepare_angular(theta.x, L, sector, int(unique.size()), rad == done, mmax);
         } else
 #endif
         if (fitted) {
             tab = angular(unique, theta);
-            if (bullet) {
+            if (bullet && !cpu_chart) {
                 for (auto *values : {&tab.pi, &tab.tau, &tab.d}) {
                     auto source = std::move(*values);
                     values->resize(2*source.size());
@@ -888,7 +1005,7 @@ int main(int argc, char **argv) try {
                 if (!std::isfinite(v.real()) || !std::isfinite(v.imag()))
                     throw std::runtime_error("nonfinite layer");
         };
-#ifdef WITH_CUDA
+#if defined(WITH_CUDA) || defined(IITM_CPU_CHART)
         if (chart_mode) {
             const auto f = fourier(g, radii.x[rad], theta, L);
             int id = 0;
@@ -899,9 +1016,23 @@ int main(int argc, char **argv) try {
                     try {
                         if (!chart.active)
                             chart.start(part, b, radii.x[rad], done > 0);
-                        chart.layer(b, g, f, tab.half, radii.x[rad], radii.w[rad], !weights_sent, chart_ortho);
+                        chart.layer(b, g, f, tab, radii.x[rad], radii.w[rad], !weights_sent,
+                                    chart_ortho, adaptive, check_no_pivot);
                     } catch (const std::runtime_error &e) {
-                        if (require_chart || std::string(e.what()).find("chart Gram") == std::string::npos)
+                        if (std::string(e.what()).find("chart Gram") == std::string::npos)
+                            throw;
+                        if (adaptive) {
+                            // Restart from the last portable checkpoint. Never reuse
+                            // the failed adaptive snapshot with a different cadence.
+                            std::clog << e.what() << "; retrying with conservative chart cadence\n";
+                            setenv(projected_bullet ? "IITM_BULLET_ORTHO" : "IITM_UNSPLIT_ORTHO", "0", 1);
+                            const std::string retry = std::to_string(std::min(4, chart_ortho));
+                            setenv("IITM_CHART_ORTHO", retry.c_str(), 1);
+                            close(lock.fd);
+                            execv("/proc/self/exe", argv);
+                            throw std::runtime_error("cannot retry with conservative chart cadence");
+                        }
+                        if (require_chart)
                             throw;
                         // The FP32 chart lost its basis. Run this packet again on the
                         // standard CUDA layers from the last T checkpoint.
@@ -912,8 +1043,8 @@ int main(int argc, char **argv) try {
                         throw std::runtime_error("cannot restart on the standard CUDA layers");
                     }
                     weights_sent = true;
-                    if (checkpoint) {
-                        chart.finish(part, b, finish == "fp64" || (finish == "final" && rad + 1 == nr));
+                    if (checkpoint && (!projection || rad+1==nr)) {
+                        chart.finish(part, b, finish == "fp64" || (finish == "final" && rad + 1 == nr), output_degree);
                         for (Z v : part.a)
                             if (!std::isfinite(v.real()) || !std::isfinite(v.imag()))
                                 throw std::runtime_error("nonfinite chart checkpoint");
@@ -945,9 +1076,27 @@ int main(int argc, char **argv) try {
             advance(minus, second, second_chart);
         } else
             advance(T, first, first_chart);
+#if defined(WITH_CUDA) || defined(IITM_CPU_CHART)
+        if (checkpoint && projection && rad+1<nr) {
+            std::ofstream out(temp, std::ios::binary);
+            out << key.str() << '\n' << rad+1 << '\n';
+            for (auto &chart : charts)
+                if (chart.active) chart.write_state(out,false);
+            out.close();
+            if (!out) throw std::runtime_error("chart state checkpoint write failed");
+            fs::rename(temp,state_file);
+        } else
+#endif
         if (checkpoint && !save_work) {
             std::ofstream out(temp, std::ios::binary);
-            out << key.str() << '\n' << rad + 1 << '\n';
+            if (projection) {
+                while (!ms.empty() && ms.back().l>output_degree) ms.pop_back();
+                out << std::setprecision(17) << "IITMBT" << mmax << ' ' << ka << ' ' << index_token(ri) << ' '
+                    << aspect << ' ' << output_degree << ' ' << nr << ' ' << nt << ' ' << sector << ' '
+                    << parity << ' ' << ms.size() << '\n' << nr << '\n';
+            } else {
+                out << key.str() << '\n' << rad + 1 << '\n';
+            }
             if (split)
                 write_mirror(out, ms, plus, first, minus, second);
             else
@@ -956,7 +1105,7 @@ int main(int argc, char **argv) try {
             if (!out)
                 throw std::runtime_error("checkpoint write failed");
             fs::rename(temp, file);
-#ifdef WITH_CUDA
+#if defined(WITH_CUDA) || defined(IITM_CPU_CHART)
             if (chart_mode) {
                 portable_layer = rad + 1;
                 fs::remove(snapshot);

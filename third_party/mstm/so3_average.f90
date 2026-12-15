@@ -21,10 +21,14 @@ abstract interface
  end subroutine
 end interface
 contains
-subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_path,mirror_polarization)
+subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_path,mirror_polarization,vertical_pairs,azimuth_limit)
          integer,intent(in)::nodr,cyclic_order
-         logical,optional,intent(in)::compact_rows,mirror_polarization
-         logical::single_incident
+         integer,optional,intent(in)::azimuth_limit
+         integer::mcap
+         logical,optional,intent(in)::compact_rows,mirror_polarization,vertical_pairs
+         logical::single_incident,paired,progress
+         character(16)::progress_env
+         integer::vfirst,step,npositive,partner
          procedure(degree_reader),optional::read_degree
          character(*),optional,intent(in)::input_path
          complex(BEM_SO3_STORAGE_KIND),optional,intent(inout)::tc(:,:,:,:)
@@ -39,17 +43,28 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
          real(8)::vc(0:4*nodr+2),fl,fl2
 
 #ifdef IITM_BLAS_SO3
-         integer::vmax,vq,lstart,ldpanel
+         integer::vmax,vq,lstart,ldpanel,qlo,qhi,qend,qspan
          integer(8)::count_l
          integer(8),allocatable::degree_offset(:,:,:)
          complex(8),allocatable::packed_degree(:,:,:),conjpanel(:,:,:,:,:)
          complex(8)::sum1,sum2
          real(8)::coupling(nodr)
 #endif
+         call get_environment_variable('IITM_SO3_PROGRESS',progress_env)
+         progress=trim(progress_env)=='1'
+         paired=.false.
+         if(present(vertical_pairs))paired=vertical_pairs
          single_incident=.false.
          if(present(mirror_polarization))single_incident=mirror_polarization
          if(single_incident.and.(.not.present(read_degree).or.modulo(cyclic_order,2)/=0)) &
            error stop "mirror polarization requires native even-order sectors"
+         if(paired.and.(single_incident.or..not.present(read_degree).or.cyclic_order/=6)) &
+           error stop 'vertical pairing requires native dual-polarization C6v blocks'
+         mcap=nodr
+         if(present(azimuth_limit))then
+            if(azimuth_limit>0.and..not.paired)error stop 'restricted basis requires vertical pairing'
+            if(azimuth_limit>0)mcap=min(nodr,azimuth_limit)
+         endif
          nodrw=2*nodr
          nblk=nodr*(nodr+2)
          row_index=[(i,i=1,nblk)]
@@ -91,16 +106,38 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
 !$omp end parallel do
          endif
 
+         allocate(dm(nodr,nodr,2,2,3,-nodr-1:nodr+1))
+         allocate(panel(nodr,2,2,-nodr-1:nodr+1,batch),am(2,2,nodr,batch))
+#ifdef IITM_BLAS_SO3
+         allocate(conjpanel(nodr,2,2,-nodr-1:nodr+1,batch))
+         ldpanel=4*nodr*(2*nodr+3)
+#endif
+         dm=0d0
 #ifdef IITM_BLAS_SO3
 !        Place all incident degrees for an (n,t,v) triple next to each other.
 !        The same rows are then read many times for different total degrees w.
          vmax=2*nodr/cyclic_order
          allocate(degree_offset(-nodr:nodr,-vmax:vmax,nodr))
+         qend=2*mcap/cyclic_order
+         qspan=2*vmax+1
+         if(present(azimuth_limit))then
+!           Different v contribute independent outer products to dm. Only
+!           the paired +/- v need to be resident together, never all v.
+            if(azimuth_limit>0)qspan=8
+         endif
+         do qlo=merge(0,-vmax,paired),qend,qspan
+         qhi=min(qend,qlo+qspan-1)
+         if(progress.and.qspan==8)then
+            write(*,'(A,I0,A,I0,A,I0)') 'SO3 azimuth groups ',qlo,'..',qhi,'/',qend
+            flush(6)
+         endif
+         degree_offset=-int(nodr,8)-1
          count_l=0
          do n=1,nodr
-          do vq=-vmax,vmax
+          do vq=qlo,qhi
            v=vq*cyclic_order
-           do t=-n,n
+           do t=-min(n,mcap),min(n,mcap)
+            if(abs(t-v)>mcap)cycle
             lstart=max(1,abs(t-v))
             degree_offset(t,vq,n)=count_l+1-lstart
             count_l=count_l+max(0,nodr-lstart+1)
@@ -128,30 +165,37 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
 !$omp end parallel do
          endif
 #endif
-         allocate(dm(nodr,nodr,2,2,3,-nodr-1:nodr+1))
-         allocate(panel(nodr,2,2,-nodr-1:nodr+1,batch),am(2,2,nodr,batch))
-#ifdef IITM_BLAS_SO3
-         allocate(conjpanel(nodr,2,2,-nodr-1:nodr+1,batch))
-         ldpanel=4*nodr*(2*nodr+3)
-#endif
-         dm=0d0
          do w=0,nodrw
             last=(w/cyclic_order)*cyclic_order
-            do first=-last,last,batch*cyclic_order
-               nv=min(batch,(last-first)/cyclic_order+1)
+            vfirst=merge(0,-last,paired)
+#ifdef IITM_BLAS_SO3
+            if(paired)then
+               vfirst=qlo*cyclic_order
+               last=min(last,qhi*cyclic_order)
+               if(last<vfirst)cycle
+            endif
+#endif
+            step=merge(batch/2,batch,paired)
+            do first=vfirst,last,step*cyclic_order
+               npositive=min(step,(last-first)/cyclic_order+1)
+               nv=npositive
+               if(paired)nv=2*npositive-merge(1,0,first==0)
 !              Reuse the second coupling coefficient across all v in a batch.
 #ifdef IITM_BLAS_SO3
-!$omp parallel do schedule(dynamic) private(slot,v,t,tn,l,m,k,u,lo,hi,vc,am,kl,fl,sum1,sum2,coupling)
+!$omp parallel do schedule(dynamic) private(slot,v,t,tn,l,m,k,u,lo,hi,vc,am,kl,fl,sum1,sum2,coupling,partner)
 #else
 !$omp parallel do schedule(dynamic) private(slot,v,t,tn,l,m,k,u,lo,hi,vc,am,kl,fl)
 #endif
                do n=max(1,w-nodr),nodr
                   lo=max(1,abs(w-n))
                   hi=min(nodr,w+n)
-                  am(:,:,lo:hi,1:nv)=0d0
-                  do slot=1,nv
+                  am(:,:,lo:hi,1:npositive)=0d0
+                  do slot=1,npositive
                      v=first+(slot-1)*cyclic_order
-                     do t=-n,n
+                     do t=-min(n,mcap),min(n,mcap)
+!                       No incident degree exists when |v-t| exceeds hi.
+!                       Skip the empty sum before seeding the recurrence.
+                        if(abs(v-t)>min(hi,mcap))cycle
                         tn=n*(n+1)+t
                         call vcfunc(v,w,-t,n,vc)
 #ifdef IITM_BLAS_SO3
@@ -194,7 +238,7 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
                         do l=lo,hi
                            coupling(l)=-(-1)**l*vc(l)/dble(2*l+1)
                         enddo
-                        do slot=1,nv
+                        do slot=1,npositive
                            sum1=0;sum2=0
                            do l=lo,hi
                               sum1=sum1+am(1,k,l,slot)*coupling(l)
@@ -203,6 +247,16 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
                            panel(n,1,k,u,slot)=phase(n)*sum1
                            panel(n,2,k,u,slot)=phase(n)*sum2
                            conjpanel(n,:,k,u,slot)=conjg(panel(n,:,k,u,slot))
+!                          C6v vertical reflection swaps incident helicities.
+!                          Reversing all orders in the two CG factors gives
+!                          the same (-1)^(w+n+l) twice. Only the outgoing
+!                          polarization sign survives. v=0 is not doubled.
+                           if(paired.and.(first/=0.or.slot>1))then
+                             partner=npositive+slot-merge(1,0,first==0)
+                             panel(n,1,3-k,-u,partner)=-panel(n,1,k,u,slot)
+                             panel(n,2,3-k,-u,partner)= panel(n,2,k,u,slot)
+                             conjpanel(n,:,3-k,-u,partner)=conjg(panel(n,:,3-k,-u,partner))
+                           endif
                         enddo
 #else
                         panel(n,:,k,u,1:nv)=0d0
@@ -255,11 +309,17 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
                enddo
 !$omp end parallel do
             enddo
+            if(progress.and.(mod(w,8)==0.or.w==nodrw))then
+               write(*,'(A,I0,A,I0)') 'SO3 coupled degree ',w,'/',nodrw
+               flush(6)
+            endif
          enddo
-         deallocate(am,panel)
 #ifdef IITM_BLAS_SO3
-         deallocate(packed_degree,degree_offset,conjpanel)
+         deallocate(packed_degree)
+         enddo
+         deallocate(degree_offset,conjpanel)
 #endif
+         deallocate(am,panel)
          allocate(fm(3,nodr,2,nodr,2))
             aw=0.d0
             bw=0.d0

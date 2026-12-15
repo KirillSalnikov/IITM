@@ -1,0 +1,18 @@
+{
+  "shape": "bullet",
+  "ka": 200.0,
+  "index": 1.3116,
+  "aspect": 2.0210779381872377,
+  "wavelength": 0.532,
+  "nr": 2100,
+  "nt": 3584,
+  "radial_grid": "midpoint",
+  "stages": [[245,200],[290,475],[345,800],[385,1050],[415,1250],[460,1500],[495,1720],[534,2100]],
+  "bullet_mmax": 167,
+  "chart_tile": 4096,
+  "chart_host_from": 38000,
+  "project_output": true,
+  "contraction_order": 414,
+  "disk_reserve_gib": 30,
+  "angles": 181
+}

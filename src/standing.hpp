@@ -2,6 +2,9 @@
 // Included after material_rows(), since material assembly is shared with the
 // outgoing-wave solver. All transposes below are ordinary transposes.
 #include <limits>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #ifdef SCIPY_BLAS
 #define dgemm_ scipy_dgemm_
@@ -502,8 +505,7 @@ struct StandingBlock {
         std::vector<double> norm(n);
         std::vector<int> electric, position(n, -1);
         for (int i = 0; i < n; i++) {
-            int l = ms[i].l;
-            norm[i] = std::sqrt((2. * l + 1) / (2. * l * (l + 1)));
+            norm[i] = g.mode_norm(ms[i], r, dr);
             if (ms[i].pol) {
                 position[i] = electric.size();
                 electric.push_back(i);
@@ -535,7 +537,17 @@ struct StandingBlock {
         const std::string mode = assembly ? assembly : "auto";
         if (mode != "auto" && mode != "pairs" && mode != "blas")
             throw std::invalid_argument("IITM_MATERIAL_ASSEMBLY expects auto, pairs or blas");
-        if (mode == "blas" || (mode == "auto" && n >= 3000 && a.half >= 48)) {
+        // A single-thread sector worker benefits from grouping much earlier.
+        // On multiple threads the parallel pair loop stays competitive longer.
+        int threshold = 3000;
+        if (!b.eigen && b.polarizations == 1 && !ms.empty() &&
+            (std::abs(ms.front().m) == 1 || std::abs(ms.front().m) == 2)
+#ifdef _OPENMP
+            && omp_get_max_threads() == 1
+#endif
+        )
+            threshold = 128;
+        if (mode == "blas" || (mode == "auto" && n >= threshold && a.half >= 48)) {
             grouped_material(b, a, f, norm, position, g, r, dr, vt, vr);
         } else {
             material_rows(
@@ -569,7 +581,7 @@ struct StandingBlock {
                                 reduced.prepare(vt, vr, electric, c);
         InnerShell inner;
         const double full = dr * r * r * (g.index * g.index - 1.);
-        const bool near_sphere = can_reduce && n <= 4096 && coverage > .94 &&
+        const bool near_sphere = can_reduce && !g.dispersion && n <= 4096 && coverage > .94 &&
                                  inner.prepare(vt, vr, electric, c, full, full / (g.index * g.index));
         // For many incident columns, solve once for the radial response
         // (I + Vr C Vt_ee C)^-1 Vr, then apply it to each RHS with GEMM.

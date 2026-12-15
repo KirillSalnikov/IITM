@@ -13,7 +13,18 @@ program high_order_so3
   ! d^600 at cos(theta)=0.123 from Jacobi polynomials, indices (0,0),(2,0),(2,-2),(2,2).
   real(8), parameter :: expected(4) = [.007184326628044031d0,-.007171184332629505d0, &
        .006943830248894637d0,.0073719283040107764d0]
-  call init(600)
+  ! The projected bullet uses orders through 440, hence 880 in SO(3).
+  ! Check the large coupled degrees as well as the independent values below.
+  call init(880)
+  block
+    real(8) :: extended(0:1320), angular(4,0:880)
+    call vcfunc(156,880,-167,440,extended)
+    if (.not.all(ieee_is_finite(extended)).or.abs(dot_product(extended,extended)-1d0)>1d-12) &
+         error stop "invalid restricted high-order coupling"
+    call scattering_rotations(-1d0,880,angular)
+    if (.not.all(ieee_is_finite(angular)).or.maxval(abs(angular(:,880)-[1d0,0d0,1d0,0d0]))>1d-10) &
+         error stop "invalid high-order backscatter rotation"
+  end block
   call vcfunc(494,554,143,174,v)
   if (.not.all(ieee_is_finite(v))) error stop "nonfinite angular coupling"
   if (maxval(abs(v(degrees)-cg))>3d-13.or.abs(dot_product(v,v)-1d0)>3d-13) &

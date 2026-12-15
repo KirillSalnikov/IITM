@@ -41,7 +41,80 @@ def read(path):
         return np.fromfile(f, np.complex128)
 
 
+def dispersion(root, gpu=False):
+    """Check all mirror parities, the standing and outgoing backends, and checkpoint isolation."""
+    def solve(folder, s, p, stop=32, device="cpu", direct=False, rule="dispersion", **kwargs):
+        args, env = block(folder, 32, s, p, device, order=15, stop=stop,
+                          IITM_POLAR_FROZEN="0", IITM_RADIAL_NESTED="0", **kwargs)
+        args[-1] = rule
+        if direct:
+            env.pop("IITM_FAST_LAYERS")
+        return args, env
+
+    def load(filename):
+        with filename.open("rb") as f:
+            assert f.readline().split()[0] == b"IITMHEX6" and int(f.readline()) == 32
+            return np.fromfile(f, np.complex128)
+
+    reference = root / "phase-reference"
+    candidate = root / "phase-test"
+    for s in range(4):
+        for p in (0, 1):
+            name = f"s{s}p{p}.bin"
+            run(solve(reference, s, p, direct=True))
+            settings = dict(device="cuda" if gpu else "cpu")
+            run(solve(candidate, s, p, stop=16, **settings))
+            assert "incompatible" in run(solve(candidate, s, p, rule="midpoint", **settings), fail=True)
+            run(solve(candidate, s, p, **settings))
+            x, y = load(reference / name), load(candidate / name)
+            assert np.linalg.norm(y-x) / np.linalg.norm(x) < (1.e-4 if gpu else 2.e-11)
+    plan = dict(ka=6, index=1.3116, aspect=ASPECT, nr=32, nt=96, radial_grid="dispersion")
+    assert saved_layer(candidate / "s0p0.bin", plan, 15, 0, 0, 32) == 32
+    average_order(candidate, root / "phase-avg", 14, .532, 1)
+    assert np.isfinite(np.load(root / "phase-avg/mueller.npz")["mueller_um2_per_sr"]).all()
+    # Ensure this path has an observable effect and the correction decreases under refinement.
+    diffs = []
+    for nr in (32, 64):
+        values = []
+        for rule in ("dispersion", "midpoint"):
+            folder = root / f"case-{nr}-{rule}"
+            args, env = block(folder, nr, 1, order=15, IITM_POLAR_FROZEN="0", IITM_RADIAL_NESTED="0")
+            args[-1] = rule
+            run((args, env))
+            with (folder / "s1p0.bin").open("rb") as f:
+                f.readline()
+                f.readline()
+                values.append(np.fromfile(f, np.complex128))
+        diffs.append(np.linalg.norm(values[0]-values[1]))
+    assert 0 < diffs[1] < .45 * diffs[0]
+    assert "dispersion" in run(solve(root / "bad-profile", 0, 0, IITM_HEX_SHAPE="droxtal"), fail=True)
+    args, env = solve(root / "bad-frozen", 0, 0)
+    env["IITM_POLAR_FROZEN"] = "1"
+    assert "dispersion" in run((args, env), fail=True)
+
+
 def cpu(root):
+    dispersion(root)
+    from hybrid_column import unsplit_options
+    assert unsplit_options({}, True) == dict(IITM_UNSPLIT_ORTHO="0", IITM_RADIAL_NOPIVOT="0")
+    assert unsplit_options(dict(unsplit_ortho=12, radial_no_pivot=True), True) == dict(
+        IITM_UNSPLIT_ORTHO="12", IITM_RADIAL_NOPIVOT="1")
+    for args, gpu in ((dict(unsplit_ortho=17), True), (dict(unsplit_ortho=12), False),
+                      (dict(shape="bullet", radial_no_pivot=True), True),
+                      (dict(radial_no_pivot="false"), True)):
+        try:
+            unsplit_options(args, gpu)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid unsplit settings accepted")
+    # Use enough modes and angles to exercise the single-worker BLAS path.
+    for s in (1, 2):
+        test, control = root / f"grouped{s}", root / f"pairs{s}"
+        for dest, method in ((test, "auto"), (control, "pairs")):
+            run(block(dest, 24, s, order=32, IITM_MATERIAL_ASSEMBLY=method))
+        name = f"s{s}p0.bin"
+        np.testing.assert_allclose(read(test / name), read(control / name), atol=2e-12, rtol=2e-11)
     for nr in (24, 48, 96):
         dest = root / str(nr)
         for s in range(4):
@@ -103,6 +176,7 @@ def cpu(root):
 
 
 def cuda(root):
+    dispersion(root, gpu=True)
     for s in (0, 1, 3):
         prefix = f"s{s}p0"
         dest, restart = root / f"gpu{s}", root / f"resume{s}"
@@ -127,6 +201,23 @@ def cuda(root):
         drift = np.linalg.norm(a-b)/np.linalg.norm(a)
         assert err < 1e-4 and drift < 1e-6, (s, err, drift)
         print("GPU chart, sector", s, "error vs CPU", err, "restart drift", drift)
+    for s in (1, 2, 3):
+        base, accelerated = root / f"default{s}", root / f"unsplit{s}"
+        settings = dict(nr=96, sector=s, order=30, device="cuda", IITM_CHART_LOG="1")
+        run(block(base, **settings))
+        log = run(block(accelerated, **settings, IITM_UNSPLIT_ORTHO="12", IITM_RADIAL_NOPIVOT="1"))
+        assert ("radial LU" in log) == (s in (1, 2))
+        if s != 3:
+            # Radial conditioning may cap the first doubling below eight.
+            # Check that the schedule actually expands and respects the cap.
+            intervals = [int(line.split()[-1]) for line in log.splitlines() if "next interval" in line]
+            assert "dominant" in log and intervals
+            assert 1 <= min(intervals) < max(intervals) <= 12 and max(intervals) >= 8, intervals
+        name = f"s{s}p0.bin"
+        dense, fast = read(base / name), read(accelerated / name)
+        error = np.linalg.norm(dense-fast) / np.linalg.norm(dense)
+        assert error < 1.e-4, (s, error)
+        print("Adaptive CUDA sector", s, "relative error", error)
     # A broken second mirror snapshot must fall back to both portable parts.
     folder = root / "fallback"
     settings = block(folder, 48, 0, device="cuda", order=22)

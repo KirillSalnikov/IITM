@@ -2,11 +2,22 @@
 // Included at the end of dense_cuda.cu: it shares the handles, the buffers
 // and the angular tables of the fast shell solver.
 #include "chart_cuda.hpp"
+#include <cstdio>
+#include <map>
 namespace {
 constexpr int chart_tile = 16;  // modes per tile edge in the assembly
 constexpr int chart_chunk = 32; // polar nodes staged in shared memory
+struct PolarGroups {
+    std::vector<int> m, offset, electric, block;
+    Buffer<int> perm, rank, group_m;
+    Buffer<int3> address; // grouped index, group length, start of the complete-circle block
+};
 struct ChartPart {
+    PolarGroups groups;
     Buffer<float> regular, irregular;
+    // Above the resident limit only the current columns are on the card.
+    std::vector<float> host_a, host_b;
+    bool spill() const { return !host_a.empty(); }
     Buffer<int> pairs;
     size_t pair_count = 0;
     int n = 0, q = 0;
@@ -124,6 +135,7 @@ __global__ void chart_same_m(const ChartMode *modes, int n, int q, const int *pa
         return;
     const int lane = threadIdx.x % 32;
     const int i = pairs[2 * id], j = pairs[2 * id + 1];
+    if (i >= n || j >= n) return; // only the electric block for a factored layer
     const ChartMode row = modes[i], col = modes[j];
     const double *iu = (row.pol ? tau : pi) + size_t(row.index) * nt;
     const double *iv = (row.pol ? pi : tau) + size_t(row.index) * nt;
@@ -172,10 +184,32 @@ __global__ void chart_add_identity(float *a, int n) {
     if (i < n)
         a[i + size_t(n) * i] += 1.f;
 }
-__global__ void chart_field(const ChartMode *modes, const float *regular, const float *irregular, int n, int q,
+// A = I + Vr C Vt_ee C. Strict column diagonal dominance is preserved
+// by elimination, so partial pivoting would leave the rows in place. Require
+// a factor-two margin in every column and reject nonfinite entries. The
+// reduction is read-only and uses one block per contiguous matrix column.
+__global__ void chart_check_dominance(const float *a, int q, int *reject) {
+    const int j = blockIdx.x, lane = threadIdx.x;
+    const float *column = a + size_t(j) * q;
+    float sum = 0.f;
+    for (int i = lane; i < q; i += blockDim.x)
+        if (i != j)
+            sum += fabsf(column[i]);
+    __shared__ float partial[256];
+    partial[lane] = sum;
+    __syncthreads();
+    for (int stride = 128; stride; stride /= 2) {
+        if (lane < stride)
+            partial[lane] += partial[lane + stride];
+        __syncthreads();
+    }
+    if (!lane && !(isfinite(column[j]) && fabsf(column[j]) > 2.f * partial[0]))
+        atomicExch(reject, 1);
+}
+__global__ void chart_field(const ChartMode *modes, const float *regular, const float *irregular, int n, int q, int cols,
                             float *field, float *radial) {
     const size_t id = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (id >= size_t(n) * n)
+    if (id >= size_t(n) * cols)
         return;
     const int i = id % n, j = id / n;
     const ChartMode &v = modes[i];
@@ -185,23 +219,23 @@ __global__ void chart_field(const ChartMode *modes, const float *regular, const 
         radial[i + size_t(q) * j] = v.jr * a + v.yr * b;
 }
 // radial(a,j) = (radial(a,j) - c_a x(a,j)) on the way in, c_a radial_x(a,j) on the way out.
-__global__ void chart_radial_rhs(const ChartMode *modes, const float *x, int n, int q, float *radial) {
+__global__ void chart_radial_rhs(const ChartMode *modes, const float *x, int n, int q, int cols, float *radial) {
     const size_t id = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (id >= size_t(q) * n)
+    if (id >= size_t(q) * cols)
         return;
     const int a = id % q, j = id / q;
     radial[id] -= modes[a].c * x[a + size_t(n) * j];
 }
-__global__ void chart_radial_scale(const ChartMode *modes, const float *radial_x, int n, int q, float *out) {
+__global__ void chart_radial_scale(const ChartMode *modes, const float *radial_x, int n, int q, int cols, float *out) {
     const size_t id = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (id >= size_t(q) * n)
+    if (id >= size_t(q) * cols)
         return;
     out[id] = modes[id % q].c * radial_x[id];
 }
-__global__ void chart_update(const ChartMode *modes, const float *x, const float *radial_x, int n, int q,
+__global__ void chart_update(const ChartMode *modes, const float *x, const float *radial_x, int n, int q, int cols,
                              float *regular, float *irregular, int *invalid) {
     const size_t id = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (id >= size_t(n) * n)
+    if (id >= size_t(n) * cols)
         return;
     const int i = id % n, j = id / n;
     const ChartMode &v = modes[i];
@@ -254,7 +288,7 @@ __global__ void chart_scale_columns(float *regular, float *irregular, const floa
         return;
     const float f = factor[id / n];
     regular[id] *= f;
-    irregular[id] *= f;
+    if (irregular) irregular[id] *= f;
 }
 __global__ void chart_diagonal(const float *a, int n, float *out) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -270,7 +304,13 @@ __global__ void chart_finish_input(const ChartMode *modes, const float *regular,
     const int i = id % n, j = id / n;
     const float b = irregular[id];
     m[id] = make_cuFloatComplex(regular[id], b * modes[i].weight);
-    r[j + size_t(n) * i] = make_cuFloatComplex(0.f, -b);
+    if (r) r[j + size_t(n) * i] = make_cuFloatComplex(0.f, -b);
+}
+__global__ void chart_finish_rhs32(const float *irregular, int n, int first, int count, cuFloatComplex *r) {
+    const size_t id = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (id >= size_t(n)*count) return;
+    const int j = id % n, i = first + int(id / n);
+    r[id] = make_cuFloatComplex(0.f, -irregular[i + size_t(n)*j]);
 }
 // The same M in FP64 (from the FP32 chart), for the FP64 conversion.
 __global__ void chart_finish_matrix64(const ChartMode *modes, const float *regular, const float *irregular, int n,
@@ -289,6 +329,7 @@ __global__ void chart_finish_rhs64(const float *irregular, int n, int first, int
     r[id] = make_cuDoubleComplex(0., -double(irregular[i + size_t(n) * j]));
 }
 inline unsigned chart_blocks(size_t count) { return unsigned((count + 255) / 256); }
+#include "chart_factored.inc"
 // Right-multiply the chart by the inverse Cholesky factor of its weighted Gram matrix.
 double chart_orthonormalize(ChartStorage &s, ChartPart &p) {
     auto &d = device();
@@ -296,7 +337,6 @@ double chart_orthonormalize(ChartStorage &s, ChartPart &p) {
     const size_t nn = size_t(n) * n;
     const float one = 1.f, zero = 0.f;
     s.field.reserve(nn);
-    s.x.reserve(nn);
     s.column.reserve(n);
     static const bool balanced = [] {
         const char *setting = std::getenv("IITM_CHART_METRIC");
@@ -304,15 +344,27 @@ double chart_orthonormalize(ChartStorage &s, ChartPart &p) {
     }();
     const float *irregular = p.irregular.p;
     if (!balanced) {
+        s.x.reserve(nn);
         chart_weighted<<<chart_blocks(nn), 256>>>(s.modes.p, irregular, n, s.x.p);
         CHECK(cudaGetLastError());
         irregular = s.x.p;
     }
-    CHECK(cublasSsyrk(d.blas, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_T, n, n, &one, p.regular.p, n, &zero, s.field.p, n));
+    // One dense temporary suffices for both terms of A^T A + B^T B.
+    if (p.spill()) {
+        s.vt.reserve(nn);
+        upload_array(s.vt, p.host_a);
+    }
+    CHECK(cublasSsyrk(d.blas, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_T, n, n, &one,
+                      p.spill() ? s.vt.p : p.regular.p, n, &zero, s.field.p, n));
+    if (p.spill()) {
+        upload_array(s.vt, p.host_b);
+        irregular = s.vt.p;
+    }
     CHECK(cublasSsyrk(d.blas, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_T, n, n, &one, irregular, n, &one, s.field.p, n));
     chart_column_factors<<<chart_blocks(n), 256>>>(s.field.p, n, s.column.p);
     chart_scale_gram<<<chart_blocks(nn), 256>>>(s.field.p, s.column.p, n);
-    chart_scale_columns<<<chart_blocks(nn), 256>>>(p.regular.p, p.irregular.p, s.column.p, n);
+    if (!p.spill())
+        chart_scale_columns<<<chart_blocks(nn), 256>>>(p.regular.p, p.irregular.p, s.column.p, n);
     CHECK(cudaGetLastError());
     int lwork = 0;
     CHECK(cusolverDnSpotrf_bufferSize(d.solver, CUBLAS_FILL_MODE_UPPER, n, s.field.p, n, &lwork));
@@ -322,6 +374,17 @@ double chart_orthonormalize(ChartStorage &s, ChartPart &p) {
     CHECK(cudaMemcpy(&info, d.info.p, sizeof(info), cudaMemcpyDeviceToHost));
     if (info)
         throw std::runtime_error("chart Gram matrix is not positive definite; orthonormalize more often");
+    if (p.spill()) {
+        // B is already resident. Reuse its buffer for A after the solve.
+        for (auto *block : {&p.host_b, &p.host_a}) {
+            if (block == &p.host_a) upload_array(s.vt, *block);
+            chart_scale_columns<<<chart_blocks(nn), 256>>>(s.vt.p, nullptr, s.column.p, n);
+            CHECK(cudaGetLastError());
+            CHECK(cublasStrsm(d.blas, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
+                              CUBLAS_DIAG_NON_UNIT, n, n, &one, s.field.p, n, s.vt.p, n));
+            CHECK(cudaMemcpy(block->data(), s.vt.p, nn*sizeof(float), cudaMemcpyDeviceToHost));
+        }
+    }
     chart_diagonal<<<chart_blocks(n), 256>>>(s.field.p, n, s.column.p);
     CHECK(cudaGetLastError());
     std::vector<float> diagonal(n);
@@ -331,6 +394,7 @@ double chart_orthonormalize(ChartStorage &s, ChartPart &p) {
         low = std::min(low, v);
         high = std::max(high, v);
     }
+    if (p.spill()) return double(high) / low;
     CHECK(cublasStrsm(d.blas, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT, n, n,
                       &one, s.field.p, n, p.regular.p, n));
     CHECK(cublasStrsm(d.blas, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT, n, n,
@@ -344,22 +408,49 @@ void chart_modes(ChartStorage &s, ChartPart &p, const std::vector<ChartMode> &mo
     bool shifted = false;
     for (const auto &v : modes)
         shifted = shifted || v.shift;
-    if (shifted) {
+    if (shifted && p.spill()) {
+        // Apply the same exact powers of two as chart_rescale, before Gram.
+        const int n = p.n;
+        std::vector<float> fa(n), fb(n);
+        for (int i=0; i<n; ++i) {
+            if (std::abs(modes[i].shift)>126) throw std::runtime_error("excessive chart rescaling");
+            fa[i] = std::ldexp(1.f,modes[i].shift);
+            fb[i] = std::ldexp(1.f,-modes[i].shift);
+        }
+#pragma omp parallel for schedule(static)
+        for (int j=0; j<n; ++j) {
+            float *a = p.host_a.data()+size_t(j)*n, *b = p.host_b.data()+size_t(j)*n;
+#pragma omp simd
+            for (int i=0; i<n; ++i) {
+                a[i] *= fa[i];
+                b[i] *= fb[i];
+            }
+        }
+    } else if (shifted) {
         chart_rescale<<<chart_blocks(size_t(p.n) * p.n), 256>>>(s.modes.p, p.n, p.regular.p, p.irregular.p);
         CHECK(cudaGetLastError());
     }
 }
 } // namespace
-void cuda_chart_upload(int part, int n, int q, const std::vector<float> &regular,
-                       const std::vector<float> &irregular, const std::vector<int> &same_m_pairs) {
+void cuda_chart_upload(int part, int n, int q, std::vector<float> &regular,
+                       std::vector<float> &irregular, const std::vector<int> &same_m_pairs) {
     auto &p = chart_storage().part[part];
     const size_t nn = size_t(n) * n;
     if (regular.size() != nn || irregular.size() != nn || q > n)
         throw std::invalid_argument("chart upload dimensions");
+    p.groups.m.clear();
     p.n = n;
     p.q = q;
-    upload_array(p.regular, regular);
-    upload_array(p.irregular, irregular);
+    const char *limit = std::getenv("IITM_CHART_HOST_FROM");
+    if (limit && n >= std::stoi(limit)) {
+        if (!std::getenv("IITM_CHART_TILE") || std::getenv("IITM_CHART_METRIC"))
+            throw std::invalid_argument("host charts require tiled columns and the default balanced metric");
+        p.host_a.swap(regular);
+        p.host_b.swap(irregular);
+    } else {
+        upload_array(p.regular, regular);
+        upload_array(p.irregular, irregular);
+    }
     p.pair_count = same_m_pairs.size() / 2;
     if (p.pair_count)
         upload_array(p.pairs, same_m_pairs);
@@ -381,62 +472,147 @@ double cuda_chart_layer(int part, const std::vector<ChartMode> &modes, const Cha
         std::vector<float> weights(fourier.begin(), fourier.end());
         upload_array(s.weights, weights);
     }
-    s.vt.reserve(nn);
+    // Gram is dead before assembly. Once Vr contains the radial response,
+    // the two q by q temporary matrices become column buffers for the march.
+    const char *tile_env = std::getenv("IITM_CHART_TILE");
+    const int width = tile_env ? std::min(n, std::stoi(tile_env)) : n;
+    if (width <= 0) throw std::invalid_argument("IITM_CHART_TILE must be positive");
+    const size_t nw = size_t(n)*width, qw = size_t(q)*width;
     s.field.reserve(nn);
-    s.x.reserve(nn);
-    s.vr.reserve(qq);
-    s.coupled.reserve(qq);
-    s.response.reserve(qq);
-    s.radial_field.reserve(qn);
-    s.radial_x.reserve(qn);
-    const unsigned tiles = unsigned((n + chart_tile - 1) / chart_tile);
+    PolarProduct polar;
+    const bool factored = polar.prepare(p, modes, layer, width);
+    if (!factored && !p.spill()) s.vr.reserve(qq);
+    float *vt = s.field.p, *vr = s.vr.p;
+    float *host_a_tile = nullptr, *host_b_tile = nullptr;
+    float *field, *x, *radial, *rx, *response;
+    float *coupled = nullptr;
+    if (factored) {
+        // Four q x q radial buffers fit inside the Gram workspace except for
+        // a slight imbalance of electric and magnetic counts in sector zero.
+        s.field.reserve(std::max(nn,4*qq));
+        vr = s.field.p;
+        vt = vr + qq;
+        coupled = vt + qq;
+        response = coupled + qq;
+    } else if (p.spill()) {
+        // Share the orthogonalization workspace between Vr, the radial
+        // factors, and the column tiles. The first qq entries remain live.
+        s.vt.reserve(std::max({nn, 3*qq, qq+4*nw+2*qw}));
+        vr = s.vt.p;
+        response = vr + 2*qq;
+        field = vr + qq;
+        x = field + nw;
+        radial = x + nw;
+        rx = radial + qw;
+        host_a_tile = rx + qw;
+        host_b_tile = host_a_tile + nw;
+    } else if (tile_env) {
+        s.coupled.reserve(std::max(2*qq, 2*(nw+qw)));
+        response = s.coupled.p + qq;
+        field = s.coupled.p;
+        x = field + nw;
+        radial = x + nw;
+        rx = radial + qw;
+    } else {
+        s.vt.reserve(nn);
+        s.x.reserve(nn);
+        s.coupled.reserve(qq);
+        s.response.reserve(qq);
+        s.radial_field.reserve(qn);
+        s.radial_x.reserve(qn);
+        response = s.response.p;
+        field = s.vt.p;
+        x = s.x.p;
+        radial = s.radial_field.p;
+        rx = s.radial_x.p;
+    }
+    if (!factored) coupled = p.spill() ? vr+qq : s.coupled.p;
+    const int dim = factored ? q : n;
+    const unsigned tiles = unsigned((dim + chart_tile - 1) / chart_tile);
     chart_assemble<<<dim3(tiles, tiles), dim3(chart_tile, chart_tile)>>>(
-        s.modes.p, n, q, layer.eigen, shell.pi.p, shell.tau.p, shell.angular.p, s.weights.p, nt, layer.begin,
-        layer.end, layer.material, layer.inv_eps, s.vt.p, s.vr.p);
+        s.modes.p, dim, q, layer.eigen, shell.pi.p, shell.tau.p, shell.angular.p, s.weights.p, nt, layer.begin,
+        layer.end, layer.material, layer.inv_eps, vt, vr);
     CHECK(cudaGetLastError());
     if (p.pair_count && (layer.begin > 0 || layer.end < nt)) {
         chart_same_m<<<chart_blocks(32 * p.pair_count), 256>>>(
-            s.modes.p, n, q, p.pairs.p, p.pair_count, shell.pi.p, shell.tau.p, shell.angular.p, s.weights.p, nt,
-            layer.begin, layer.end, layer.material, layer.inv_eps, s.vt.p, s.vr.p);
+            s.modes.p, dim, q, p.pairs.p, p.pair_count, shell.pi.p, shell.tau.p, shell.angular.p, s.weights.p, nt,
+            layer.begin, layer.end, layer.material, layer.inv_eps, vt, vr);
         CHECK(cudaGetLastError());
     }
     if (q) {
         // response = (I + Vr C Vt_ee C)^-1 Vr, formed once for all incident columns.
-        chart_coupled<<<chart_blocks(qq), 256>>>(s.modes.p, s.vt.p, n, q, s.coupled.p);
+        chart_coupled<<<chart_blocks(qq), 256>>>(s.modes.p, vt, dim, q, coupled);
         CHECK(cudaGetLastError());
-        CHECK(cublasSgemm(d.blas, CUBLAS_OP_N, CUBLAS_OP_N, q, q, q, &one, s.vr.p, q, s.coupled.p, q, &zero,
-                          s.response.p, q));
-        chart_add_identity<<<chart_blocks(q), 256>>>(s.response.p, q);
+        CHECK(cublasSgemm(d.blas, CUBLAS_OP_N, CUBLAS_OP_N, q, q, q, &one, vr, q, coupled, q, &zero,
+                          response, q));
+        chart_add_identity<<<chart_blocks(q), 256>>>(response, q);
         CHECK(cudaGetLastError());
         int lwork = 0;
-        CHECK(cusolverDnSgetrf_bufferSize(d.solver, q, q, s.response.p, q, &lwork));
-        s.work.reserve(lwork);
-        d.piv.reserve(q);
-        CHECK(cusolverDnSgetrf(d.solver, q, q, s.response.p, q, s.work.p, d.piv.p, d.info.p));
+        CHECK(cusolverDnSgetrf_bufferSize(d.solver, q, q, response, q, &lwork));
+        // The product Vt_ee has already been consumed by the GEMM.
+        float *lu_work = coupled;
+        if (size_t(lwork) > qq) {
+            s.work.reserve(lwork);
+            lu_work = s.work.p;
+        }
+        bool no_pivot = false;
+        if (layer.check_no_pivot) {
+            CHECK(cudaMemset(d.info.p, 0, sizeof(int)));
+            chart_check_dominance<<<q, 256>>>(response, q, d.info.p);
+            CHECK(cudaGetLastError());
+            int reject;
+            CHECK(cudaMemcpy(&reject, d.info.p, sizeof(int), cudaMemcpyDeviceToHost));
+            no_pivot = reject == 0;
+            if (std::getenv("IITM_CHART_LOG"))
+                std::fprintf(stderr, "radial LU q=%d %s\n", q, no_pivot ? "dominant" : "pivoted");
+        }
+        if (!no_pivot)
+            d.piv.reserve(q);
+        CHECK(cusolverDnSgetrf(d.solver, q, q, response, q, lu_work, no_pivot ? nullptr : d.piv.p, d.info.p));
         d.check_info();
-        CHECK(cusolverDnSgetrs(d.solver, CUBLAS_OP_N, q, q, s.response.p, q, d.piv.p, s.vr.p, q, d.info.p));
-        d.check_info();
-    }
-    chart_field<<<chart_blocks(nn), 256>>>(s.modes.p, p.regular.p, p.irregular.p, n, q, s.field.p,
-                                           s.radial_field.p);
-    CHECK(cudaGetLastError());
-    CHECK(cublasSgemm(d.blas, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &one, s.vt.p, n, s.field.p, n, &zero, s.x.p, n));
-    if (q) {
-        chart_radial_rhs<<<chart_blocks(qn), 256>>>(s.modes.p, s.x.p, n, q, s.radial_field.p);
-        CHECK(cudaGetLastError());
-        CHECK(cublasSgemm(d.blas, CUBLAS_OP_N, CUBLAS_OP_N, q, n, q, &one, s.vr.p, q, s.radial_field.p, q, &zero,
-                          s.radial_x.p, q));
-        chart_radial_scale<<<chart_blocks(qn), 256>>>(s.modes.p, s.radial_x.p, n, q, s.radial_field.p);
-        CHECK(cudaGetLastError());
-        // The electric modes are the first q columns of Vt.
-        CHECK(cublasSgemm(d.blas, CUBLAS_OP_N, CUBLAS_OP_N, n, n, q, &one, s.vt.p, n, s.radial_field.p, q, &one,
-                          s.x.p, n));
+        if (no_pivot) {
+            CHECK(cublasStrsm(d.blas, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
+                              CUBLAS_DIAG_UNIT, q, q, &one, response, q, vr, q));
+            CHECK(cublasStrsm(d.blas, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
+                              CUBLAS_DIAG_NON_UNIT, q, q, &one, response, q, vr, q));
+        } else {
+            CHECK(cusolverDnSgetrs(d.solver, CUBLAS_OP_N, q, q, response, q, d.piv.p, vr, q, d.info.p));
+            d.check_info();
+        }
     }
     shell.invalid.reserve(1);
     CHECK(cudaMemset(shell.invalid.p, 0, sizeof(int)));
-    chart_update<<<chart_blocks(nn), 256>>>(s.modes.p, s.x.p, s.radial_x.p, n, q, p.regular.p, p.irregular.p,
-                                            shell.invalid.p);
-    CHECK(cudaGetLastError());
+    if (factored) {
+        polar.advance(s, p, layer, vr);
+    } else for (int first = 0; first < n; first += width) {
+        const int cols = std::min(width, n-first);
+        const unsigned blocks = chart_blocks(size_t(n)*cols);
+        const size_t base = size_t(first)*n, bytes = size_t(cols)*n*sizeof(float);
+        float *a = p.spill() ? host_a_tile : p.regular.p + base;
+        float *b = p.spill() ? host_b_tile : p.irregular.p + base;
+        if (p.spill()) {
+            CHECK(cudaMemcpy(a, p.host_a.data()+base, bytes, cudaMemcpyHostToDevice));
+            CHECK(cudaMemcpy(b, p.host_b.data()+base, bytes, cudaMemcpyHostToDevice));
+        }
+        chart_field<<<blocks, 256>>>(s.modes.p, a, b, n, q, cols, field, radial);
+        CHECK(cudaGetLastError());
+        CHECK(cublasSgemm(d.blas, CUBLAS_OP_N, CUBLAS_OP_N, n, cols, n, &one, vt, n, field, n, &zero, x, n));
+        if (q) {
+            const unsigned rb = chart_blocks(size_t(q)*cols);
+            chart_radial_rhs<<<rb, 256>>>(s.modes.p, x, n, q, cols, radial);
+            CHECK(cudaGetLastError());
+            CHECK(cublasSgemm(d.blas, CUBLAS_OP_N, CUBLAS_OP_N, q, cols, q, &one, vr, q, radial, q, &zero, rx, q));
+            chart_radial_scale<<<rb, 256>>>(s.modes.p, rx, n, q, cols, radial);
+            CHECK(cudaGetLastError());
+            CHECK(cublasSgemm(d.blas, CUBLAS_OP_N, CUBLAS_OP_N, n, cols, q, &one, vt, n, radial, q, &one, x, n));
+        }
+        chart_update<<<blocks, 256>>>(s.modes.p, x, rx, n, q, cols, a, b, shell.invalid.p);
+        CHECK(cudaGetLastError());
+        if (p.spill()) {
+            CHECK(cudaMemcpy(p.host_a.data()+base, a, bytes, cudaMemcpyDeviceToHost));
+            CHECK(cudaMemcpy(p.host_b.data()+base, b, bytes, cudaMemcpyDeviceToHost));
+        }
+    }
     int invalid = 0;
     CHECK(cudaMemcpy(&invalid, shell.invalid.p, sizeof(invalid), cudaMemcpyDeviceToHost));
     if (invalid)
@@ -447,13 +623,18 @@ void cuda_chart_snapshot(int part, std::vector<float> &regular, std::vector<floa
     // Intermediate saves only read the chart and never perturb the layer recurrence.
     auto &p = chart_storage().part[part];
     const size_t nn = size_t(p.n) * p.n;
+    if (p.spill()) {
+        regular = p.host_a;
+        irregular = p.host_b;
+        return;
+    }
     regular.resize(nn);
     irregular.resize(nn);
     CHECK(cudaMemcpy(regular.data(), p.regular.p, nn * sizeof(float), cudaMemcpyDeviceToHost));
     CHECK(cudaMemcpy(irregular.data(), p.irregular.p, nn * sizeof(float), cudaMemcpyDeviceToHost));
 }
 double cuda_chart_matrix(int part, const std::vector<ChartMode> &modes, std::vector<float> &y,
-                         const ChartSink &sink) {
+                         const ChartSink &sink, const ChartSink32 &sink32) {
     auto &s = chart_storage();
     auto &d = device();
     auto &p = s.part[part];
@@ -464,6 +645,51 @@ double cuda_chart_matrix(int part, const std::vector<ChartMode> &modes, std::vec
     // Free the layer buffers: the two complex matrices need their room.
     for (auto *b : {&s.vt, &s.field, &s.x, &s.vr, &s.coupled, &s.response, &s.radial_field, &s.radial_x})
         b->release();
+    if (p.spill()) {
+        if (sink || !sink32) throw std::invalid_argument("host charts require projected FP32 output");
+        // Construct M in slabs. Neither a full complex RHS nor a second
+        // copy of the full complex solution is required on the host.
+        const int chunk = std::min(n, 512);
+        Buffer<cuFloatComplex> m, rhs, work;
+        m.reserve(nn);
+        std::vector<float> tile(2*size_t(chunk)*n);
+        for (int first=0; first<n; first+=chunk) {
+            const int cols = std::min(chunk,n-first);
+#pragma omp parallel for schedule(static)
+            for (int j=0; j<cols; ++j)
+                for (int i=0; i<n; ++i) {
+                    const size_t k = size_t(j)*n+i, id = size_t(first)*n+k;
+                    tile[2*k] = p.host_a[id];
+                    tile[2*k+1] = p.host_b[id]*modes[i].weight;
+                }
+            CHECK(cudaMemcpy(m.p+size_t(first)*n,tile.data(),size_t(cols)*n*sizeof(cuFloatComplex),cudaMemcpyHostToDevice));
+        }
+        int lwork=0;
+        CHECK(cusolverDnCgetrf_bufferSize(d.solver,n,n,m.p,n,&lwork));
+        work.reserve(lwork);
+        d.piv.reserve(n);
+        CHECK(cusolverDnCgetrf(d.solver,n,n,m.p,n,work.p,d.piv.p,d.info.p));
+        d.check_info();
+        work.release();
+        rhs.reserve(size_t(chunk)*n);
+        for (int first=0; first<n; first+=chunk) {
+            const int cols = std::min(chunk,n-first);
+#pragma omp parallel for schedule(static)
+            for (int j=0; j<n; ++j)
+                for (int i=0; i<cols; ++i) {
+                    const size_t k = size_t(i)*n+j;
+                    tile[2*k] = 0;
+                    tile[2*k+1] = -p.host_b[size_t(j)*n+first+i];
+                }
+            const size_t bytes = size_t(cols)*n*sizeof(cuFloatComplex);
+            CHECK(cudaMemcpy(rhs.p, tile.data(), bytes, cudaMemcpyHostToDevice));
+            CHECK(cusolverDnCgetrs(d.solver,CUBLAS_OP_T,n,cols,m.p,n,d.piv.p,rhs.p,n,d.info.p));
+            d.check_info();
+            CHECK(cudaMemcpy(tile.data(),rhs.p,bytes,cudaMemcpyDeviceToHost));
+            sink32(first,cols,tile.data());
+        }
+        return spread;
+    }
     if (sink) {
         // LU and transposed solve adapted from bigflyy/IITM 0d9c83d.
         // Transfer directly in FP64 without allocating a second host matrix.
@@ -494,11 +720,21 @@ double cuda_chart_matrix(int part, const std::vector<ChartMode> &modes, std::vec
         }
         return spread;
     }
+    const bool tiled = std::getenv("IITM_CHART_TILE") != nullptr;
+    const int chunk = tiled ? std::min(n, 1024) : n;
     Buffer<cuFloatComplex> m, r;
+    if (tiled) s.work.release();
     m.reserve(nn);
-    r.reserve(nn);
+    if (!tiled) r.reserve(nn);
     chart_finish_input<<<chart_blocks(nn), 256>>>(s.modes.p, p.regular.p, p.irregular.p, n, m.p, r.p);
     CHECK(cudaGetLastError());
+    // Keep A intact for the next checkpoint but free its device space during LU.
+    std::vector<float> saved;
+    if (tiled) {
+        saved.resize(nn);
+        CHECK(cudaMemcpy(saved.data(), p.regular.p, nn*sizeof(float), cudaMemcpyDeviceToHost));
+        p.regular.release();
+    }
     int lwork = 0;
     CHECK(cusolverDnCgetrf_bufferSize(d.solver, n, n, m.p, n, &lwork));
     Buffer<cuFloatComplex> work;
@@ -508,10 +744,24 @@ double cuda_chart_matrix(int part, const std::vector<ChartMode> &modes, std::vec
     d.check_info();
     work.release();
     // Y M = -i B  <=>  M^T Y^T = (-i B)^T.
-    CHECK(cusolverDnCgetrs(d.solver, CUBLAS_OP_T, n, n, m.p, n, d.piv.p, r.p, n, d.info.p));
-    d.check_info();
-    y.resize(2 * nn);
-    CHECK(cudaMemcpy(y.data(), r.p, nn * sizeof(cuFloatComplex), cudaMemcpyDeviceToHost));
+    y.resize(sink32 ? 2*size_t(n)*chunk : 2*nn);
+    r.reserve(size_t(n)*chunk);
+    for (int first = 0; first < n; first += chunk) {
+        const int cols = std::min(chunk, n-first);
+        const size_t count = size_t(n)*cols;
+        if (tiled) {
+            chart_finish_rhs32<<<chart_blocks(count), 256>>>(p.irregular.p, n, first, cols, r.p);
+            CHECK(cudaGetLastError());
+        }
+        CHECK(cusolverDnCgetrs(d.solver, CUBLAS_OP_T, n, cols, m.p, n, d.piv.p, r.p, n, d.info.p));
+        d.check_info();
+        CHECK(cudaMemcpy(y.data()+(sink32 ? 0 : 2*size_t(first)*n), r.p, count*sizeof(cuFloatComplex), cudaMemcpyDeviceToHost));
+        if (sink32) sink32(first,cols,y.data());
+    }
+    if (tiled) {
+        m.release();
+        upload_array(p.regular, saved);
+    }
     return spread;
 }
 

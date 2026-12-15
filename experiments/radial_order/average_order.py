@@ -10,7 +10,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-from average import average, check_native_order
+from average import average, check_native_order, bullet_limit
 
 
 def coarse_block(path, fine_header, size):
@@ -30,7 +30,6 @@ def coarse_block(path, fine_header, size):
 
 
 def average_order(source, output, order, wavelength, threads, angles=None, *, resume_output=False, coarse=None):
-    check_native_order(order, ROOT / "build/compact_so3")
     source = source.resolve()
     if order < 1:
         raise ValueError("Positive contraction order required")
@@ -41,9 +40,11 @@ def average_order(source, output, order, wavelength, threads, angles=None, *, re
     total = retained = 0.
     common = None
     with (source / "s0p0.bin").open("rb") as stream:
-        both = stream.readline().split()[0] == b"IITMBUL3"
-    if both and order > 256:
-        raise ValueError("Dual-polarization contraction above 256 requires a separate RAM estimate")
+        tag = stream.readline().split()[0]
+        cap = bullet_limit(tag.decode())
+        both = bool(cap) or tag in (b"IITMBUL3", b"IITMBUL4")
+    if not cap:
+        check_native_order(order, ROOT / "build/compact_so3", both=both)
     with tempfile.TemporaryDirectory(dir=output) as temp:
         scratch = Path(temp)
         for sector in range(4):
@@ -54,7 +55,7 @@ def average_order(source, output, order, wavelength, threads, angles=None, *, re
                     header = stream.readline().split()
                     completed = stream.readline()
                     offset = stream.tell()
-                if (len(header) != 10 or header[0] not in (b"IITMHEX2", b"IITMHEX3", b"IITMHEX4", b"IITMHEX5", b"IITMDRX3", b"IITMBUL3") or
+                if (len(header) != 10 or header[0] != tag or (not cap and tag not in (b"IITMHEX2", b"IITMHEX3", b"IITMHEX4", b"IITMHEX5", b"IITMHEX6", b"IITMDRX3", b"IITMBUL3", b"IITMBUL4")) or
                         (common is not None and common != header[:7]) or
                         int(completed) != int(header[5]) or
                         tuple(map(int, header[7:9])) != (sector, parity)):
@@ -70,6 +71,9 @@ def average_order(source, output, order, wavelength, threads, angles=None, *, re
                     continue
                 # Count the modes in the file's order. A degree prefix is contiguous.
                 keep = sum((l-sector)//6 - (-l-1-sector)//6 for l in range(1, order+1))
+                if cap:
+                    from staged_column import restricted_count
+                    keep = restricted_count(order, sector, cap)
                 if both:
                     keep *= 2
                 if keep > size:
@@ -93,12 +97,18 @@ def average_order(source, output, order, wavelength, threads, angles=None, *, re
                             kept = tile[:keep, :keep-j]
                             retained += multiplicity * (np.sum(kept.real**2) + np.sum(kept.imag**2))
                             np.ascontiguousarray(kept.T).tofile(stream)
-        average(scratch, wavelength, ROOT / "build/compact_so3", threads, angles)
+        diagnostics = {} if cap else None
+        average(scratch, wavelength, ROOT / "build/compact_so3", threads, angles, diagnostics)
         for filename in ("mueller.csv", "mueller.npz"):
             (scratch / filename).replace(output / filename)
     report = dict(contraction_order=order, source=str(source.resolve()),
                   omitted_power_fraction=(max(0., 1-retained/total) if total else 0.),
                   contraction_seconds=time.monotonic()-start)
+    if cap:
+        # For lossless projected fields this difference measures closure,
+        # including the truncated modes, not physical absorption.
+        diagnostics["extinction_minus_scattering_um2"] = diagnostics.pop("absorption_um2")
+        report.update(bullet_mmax=cap, **diagnostics)
     if coarse is not None:
         report.update(radial_extrapolation="(4*T(2N)-T(N))/3", coarse_source=str(coarse.resolve()))
     (output / "contraction.json").write_text(json.dumps(report, indent=2))
@@ -106,7 +116,7 @@ def average_order(source, output, order, wavelength, threads, angles=None, *, re
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path, help="Directory with the eight complete native blocks")
+    parser.add_argument("source", type=Path, help="Directory with four C6v or eight mirror-parity native blocks")
     parser.add_argument("--coarse", type=Path,
                         help="Matching nested N-layer blocks for Richardson extrapolation of a 2N-layer source")
     parser.add_argument("--order", type=int, required=True, help="Highest multipole in the contraction")

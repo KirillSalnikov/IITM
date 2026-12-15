@@ -24,15 +24,34 @@ def mode_counts(L):
     return [sum((l-s)//6-(-l-1-s)//6 for l in range(1,L+1)) for s in range(6)]
 
 
-def so3_ram(L, native=False, single_incident=False):
+def so3_ram(L, native=False, single_incident=False, vertical_pairs=False):
     n=L*(L+2)
     counts=mode_counts(L)
     # sum of same-residue pairs is the number of packed degree elements.
     q=2*L+3
     input_bytes = 0 if native else 64*n*max(counts)
     bytes_per_pair = 32 if native and single_incident else 64
-    return (input_bytes+bytes_per_pair*sum(c*c for c in counts)+192*L**2*q
+    pairs = sum(c*c for c in counts)
+    if vertical_pairs:
+        if not native or single_incident:
+            raise ValueError("Vertical pairing requires both native incident polarizations")
+        # Only v = m_out - m_in >= 0 is stored. The unpaired diagonal
+        # has L modes for m=0 and L-|m|+1 for each nonzero m.
+        same_m = L*L + 2*sum(j*j for j in range(1, L+1))
+        pairs = (pairs+same_m)//2
+    return (input_bytes+bytes_per_pair*pairs+192*L**2*q
             +4096*L*q + 8*(2*L+1)*(2*(2*L//6)+1)*L + 1*GIB)
+
+
+def restricted_ram(L, mcap):
+    # C6v pair batches in so3_average.f90. Cauchy-Schwarz bounds the
+    # number of degree pairs for any v by that for v = 0.
+    mcap = min(mcap, L)
+    same_m = L*L + 2*sum((L-m+1)**2 for m in range(1, mcap+1))
+    pairs = min(8, 1 + 2*mcap//6)*same_m
+    q = 2*L+3
+    return (64*pairs + 192*L**2*q + 4096*L*q
+            + 8*(2*L+1)*(2*(2*L//6)+1)*L + 2*GIB)
 
 
 def available_ram():

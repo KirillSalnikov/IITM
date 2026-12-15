@@ -3,7 +3,8 @@
 #endif
 module iitm_block_input
 implicit none
-logical :: both_polarizations=.false.
+integer :: azimuth_limit=0
+logical :: both_polarizations=.false.,vertical_pairs=.false.
 contains
 subroutine read_line(unit,line)
  integer,intent(in)::unit
@@ -32,15 +33,22 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
  real(8)::ka,aspect
  character(96)::ri,first_ri
  character(512)::line
- character(16)::magic,block_name,first_magic
+ character(16)::magic,block_name,first_magic,bullet_tag,theta_tag
  real(8)::physics(2)
  integer::grid(2)
  complex(8),allocatable::tile(:,:)
  complex(8)::z
+ bullet_tag='IITMBUL3'
+ theta_tag='IITMBUL4'
+ if(azimuth_limit>0)then
+    write(bullet_tag,'("IITMBC",I0)')azimuth_limit
+    write(theta_tag,'("IITMBT",I0)')azimuth_limit
+ endif
  do s=0,3
   expected=0
   do ell=1,order
    do az=-ell,ell
+    if(azimuth_limit>0.and.abs(az)>azimuth_limit)cycle
     if(modulo(az,6)==s)expected=expected+1
    enddo
   enddo
@@ -49,6 +57,7 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
   i=0
   do ell=1,order
    do az=-ell,ell
+    if(azimuth_limit>0.and.abs(az)>azimuth_limit)cycle
     if(modulo(az,6)/=s)cycle
     i=i+1
     degree(i)=ell
@@ -66,8 +75,8 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
         form='unformatted',status='old',action='read')
    call read_line(unit,line)
    read(line,*)magic,ka,ri,aspect,saved_order,nr,ntheta,sector,parity,nm
-   if(both_polarizations.neqv.(magic=='IITMBUL3')) error stop 'invalid polarization layout'
-   if(magic/='IITMDRX3'.and.magic/='IITMBUL3'.and.magic/='IITMHEX1'.and.magic/='IITMHEX2'.and.magic/='IITMHEX3'.and.magic/='IITMHEX4'.and.magic/='IITMHEX5'.and.magic/='IITMFAC1'.and.magic/='IITMFAC2'.and.magic/='IITMPLN1') error stop 'wrong IITM block format'
+   if(both_polarizations.neqv.(magic==bullet_tag.or.magic==theta_tag)) error stop 'invalid polarization layout'
+   if(magic/='IITMDRX3'.and.magic/=bullet_tag.and.magic/=theta_tag.and.magic/='IITMHEX1'.and.magic/='IITMHEX2'.and.magic/='IITMHEX3'.and.magic/='IITMHEX4'.and.magic/='IITMHEX5'.and.magic/='IITMHEX6'.and.magic/='IITMFAC1'.and.magic/='IITMFAC2'.and.magic/='IITMPLN1') error stop 'wrong IITM block format'
    if(s==0.and.p==0)then
     first_magic=magic; physics=[ka,aspect]; first_ri=ri; grid=[nr,ntheta]
    endif
@@ -87,7 +96,9 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
       do mirror=0,merge(1,0,s==1.or.s==2)
        sgn=1-2*mirror
        t=sgn*azimuth(i); m=sgn*azimuth(j); vq=(t-m)/6
+       if(vertical_pairs.and.vq<0)cycle
        idx=offset(t,vq,degree(i))+degree(j)
+       if(idx<1)cycle ! v belongs to a different batch
        op=2-pol(i); ip=pol(j)
        z=tile(i,j-first+1)*phase(degree(j))
        if(mirror==1.and.pol(i)/=ip)z=-z
@@ -116,7 +127,7 @@ end subroutine
 end module
 program bem_so3
 use bem_mstm_average
-use iitm_block_input, only: read_blocks,both_polarizations
+use iitm_block_input, only: read_blocks,both_polarizations,vertical_pairs,azimuth_limit
 implicit none
 logical::compact,native
 integer::n,nt,blk,j,cyclic,rows,l,m
@@ -129,22 +140,31 @@ if(trim(arg)=='--workspace')then
  write(*,'(A,I0)') 'shared_dm_panel ',batch
 #ifdef IITM_BLAS_SO3
  write(*,'(A)') 'iitm_blocks 1'
+ write(*,'(A)') 'iitm_c6v_pairs 1'
  write(*,'(A)') 'iitm_native_max_order 300'
+ write(*,'(A)') 'iitm_c6v_restricted 440 8'
 #endif
  stop
 endif
 read(arg,*)n
 call get_command_argument(2,arg);read(arg,*)nt
 blk=n*(n+2)
-if(n<1.or.n>300.or.nt<1)error stop 'invalid order/angular count'
+if(n<1.or.n>440.or.nt<1)error stop 'invalid order/angular count'
 call get_command_argument(6,arg);read(arg,*)cyclic
 if(cyclic<1)error stop "invalid symmetry order"
 call get_command_argument(7,arg);compact=trim(arg)=='compact'
 native=.false.
 #ifdef IITM_BLAS_SO3
-both_polarizations=trim(arg)=='iitm-c6v'
+vertical_pairs=trim(arg)=='iitm-c6v-pairs'
+both_polarizations=vertical_pairs.or.trim(arg)=='iitm-c6v'
 native=trim(arg)=='iitm-blocks'.or.both_polarizations
 #endif
+if(command_argument_count()>7)then
+ if(.not.vertical_pairs)error stop 'azimuth limit requires native C6v pairs'
+ call get_command_argument(8,file);read(file,*)azimuth_limit
+ if(azimuth_limit<3.or.azimuth_limit>440)error stop 'invalid azimuth limit'
+endif
+if(n>300.and.(azimuth_limit==0.or.azimuth_limit>178))error stop 'large analytic order requires restricted C6v'
 if(n>256.and..not.native)error stop 'large analytic orders require native IITM blocks'
 if(native.and.cyclic/=6)error stop 'native blocks require sixfold rotation'
 if(len_trim(arg)>0.and..not.(compact.or.native))error stop 'unknown storage layout'
@@ -173,7 +193,7 @@ open(10,file=trim(file),access='stream',form='unformatted',status='old',action='
 read(10)theta
 close(10)
 if(native)then
- call coefficients(n,sm=smc,cyclic_order=cyclic,read_degree=read_blocks,input_path=block_folder,mirror_polarization=.not.both_polarizations)
+ call coefficients(n,sm=smc,cyclic_order=cyclic,read_degree=read_blocks,input_path=block_folder,mirror_polarization=.not.both_polarizations,vertical_pairs=vertical_pairs,azimuth_limit=azimuth_limit)
 else
  call coefficients(n,tc,smc,cyclic,compact)
 endif

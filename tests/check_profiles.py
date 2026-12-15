@@ -1,5 +1,7 @@
 """Cross-check layered C6v and D6h profiles against the independent OBJ integral."""
 
+import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -46,6 +48,22 @@ def error(a, b):
     return np.max(np.abs(a - b) / b[:, 0, 0, None, None])
 
 
+def compare_vertical_pairs(folder, order):
+    """Compare every raw SO(3) element before the Mueller symmetry projection."""
+    angles = folder / "angles.bin"
+    np.linspace(0., np.pi, 181).tofile(angles)
+    fields = []
+    for mode in ("iitm-c6v", "iitm-c6v-pairs"):
+        path = folder / (mode + ".raw")
+        subprocess.run(
+            [ROOT / "build/compact_so3", str(order), "181", folder, angles, path, "6", mode],
+            check=True,
+            env=dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="2"),
+        )
+        fields.append(np.fromfile(path).reshape(181, 4, 4))
+    assert error(fields[1], fields[0]) < 1.e-11
+
+
 def check(base, shape):
     path = base / (shape + ".obj")
     obj(path, shape)
@@ -65,6 +83,8 @@ def check(base, shape):
         "contraction_order": 6,
     }
     solve(plan, out, True, 1, 1, 1)
+    if shape == "bullet":
+        compare_vertical_pairs(out / "L6-mid96-160", 6)
     result = matrix(out / "average-L6")
     folder = base / (shape + "-mesh")
     assert run.main(

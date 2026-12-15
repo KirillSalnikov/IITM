@@ -14,7 +14,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-from average import average, check_native_order
+from average import average, check_native_order, bullet_limit
 from run import acquire_gpu, gpu_processes
 
 
@@ -28,6 +28,10 @@ def gpu_packet():
         time.sleep(2)
 
 
+def restricted_count(order, sector, cap):
+    return sum((min(l,cap)-sector)//6 - (-min(l,cap)-1-sector)//6 for l in range(1, order+1))
+
+
 def saved_layer(path, plan, order, sector, parity, stop):
     if not path.exists():
         return 0
@@ -36,17 +40,34 @@ def saved_layer(path, plan, order, sector, parity, stop):
         layer = int(stream.readline())
         offset = stream.tell()
     fmt = b"IITMHEX3" if plan.get("radial_grid") == "midpoint" else b"IITMHEX2"
+    if plan.get("radial_grid") == "dispersion":
+        fmt = b"IITMHEX6"
     if plan.get("polar_frozen", False):
         fmt = b"IITMHEX5" if plan.get("radial_nested", False) else b"IITMHEX4"
     if plan.get("shape", "prism") != "prism":
-        fmt = {"bullet": b"IITMBUL3", "droxtal": b"IITMDRX3"}[plan["shape"]]
+        fmt = {"bullet": b"IITMBUL4", "droxtal": b"IITMDRX3"}[plan["shape"]]
     modes = sum((l-sector)//6 - (-l-1-sector)//6 for l in range(1, order+1))
-    if fmt == b"IITMBUL3":
+    if fmt == b"IITMBUL4":
+        cap = plan.get("bullet_mmax")
+        if cap:
+            fmt = f"IITMBT{cap}".encode()
+            modes = restricted_count(order, sector, cap)
         modes *= 2
+    state = path.suffix == ".state"
+    if state:
+        # Atomic real charts contain one unsplit matrix pair, or two equal
+        # reflection parts. The order and the full count are in the header.
+        parts = 2 if sector in (0, 3) else 1
+        part = modes//parts
+        bytes_expected = offset + parts*(len(str(part))+1+8*part+8*part*part)
+        if not plan.get("project_output") or layer <= 0 or layer >= plan["nr"]:
+            raise ValueError(f"Unexpected chart state {path}")
+    else:
+        bytes_expected = offset + 16*modes*modes
     if (len(header) != 10 or header[0] != fmt
             or tuple(map(float, header[1:4])) != (plan["ka"], plan["index"], plan["aspect"])
             or tuple(map(int, header[4:])) != (order, plan["nr"], plan["nt"], sector, parity, modes)
-            or not 0 <= layer <= stop or path.stat().st_size != offset + 16*modes*modes):
+            or not 0 <= layer <= stop or path.stat().st_size != bytes_expected):
         raise ValueError(f"Incompatible stage checkpoint {path}")
     return layer
 
@@ -64,7 +85,10 @@ def promote(source, target, order, step, sector):
     # Native ordering is by degree first, so every retained mode keeps its index.
     extra = sum(1 for l in range(old_order + 1, order + 1) for m in range(-l, l + 1)
                 if m % 6 == sector)
-    if header[0] == b"IITMBUL3":
+    cap = bullet_limit(header[0].decode())
+    if cap:
+        extra = 2*(restricted_count(order, sector, cap) - restricted_count(old_order, sector, cap))
+    elif header[0] in (b"IITMBUL3", b"IITMBUL4"):
         extra *= 2
     header[4], header[-1] = str(order).encode(), str(n + extra).encode()
     temporary = target.with_suffix(".tmp")
@@ -106,8 +130,10 @@ def run(ka, index, aspect, nr, nt, stages, output, threads, wavelength, contract
         raise FileNotFoundError(f"Build iitm_hex_{device} before starting")
     if angles < 2:
         raise ValueError("At least two output angles are required")
-    if radial_grid not in ("gauss", "midpoint"):
+    if radial_grid not in ("gauss", "midpoint", "dispersion"):
         raise ValueError("Unknown radial grid")
+    if radial_grid == "dispersion" and (index <= 1 or nested_radial or richardson):
+        raise ValueError("Dispersion requires index > 1 and a single non-nested grid")
     if richardson:
         nested_radial = True
         if nr < 48 or any(stop % 2 for _, stop in stages):
@@ -156,7 +182,7 @@ def solve_stages(plan, output, threads, workers, resume, *, layers_only=False):
                   for i, (_, stop) in enumerate(stages)]
     for folder in stage_dirs:
         folder.mkdir(exist_ok=True)
-    rule = "midpoint" if plan.get("radial_grid") == "midpoint" else "fitted"
+    rule = plan.get("radial_grid", "fitted")
     per_worker = threads // workers
     env = dict(os.environ, OPENBLAS_NUM_THREADS=str(per_worker), OMP_NUM_THREADS=str(per_worker),
                IITM_FAST_LAYERS="1", IITM_CHECKPOINT_EVERY="128", IITM_LAYER_RULE="radial",
@@ -249,8 +275,8 @@ def main(argv=None):
     p.add_argument("--nt",type=int,required=True)
     p.add_argument("--stages",required=True,help="Increasing order:completed-layer pairs, e.g. 40:305,54:480")
     p.add_argument("--average-order",type=int,help="Highest mode in angular contraction; full matrix is retained")
-    p.add_argument("--radial-grid", choices=("gauss","midpoint"), default="gauss",
-                   help="Radial nodes within each geometry panel (default: gauss)")
+    p.add_argument("--radial-grid", choices=("gauss","midpoint","dispersion"), default="gauss",
+                   help="Gauss (default), midpoint, or experimental phase-corrected midpoint (dispersion)")
     p.add_argument("--nested-radial", action="store_true",
                    help="Use nested midpoint panels with frozen polar counts")
     p.add_argument("--richardson", action="store_true",

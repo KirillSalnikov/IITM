@@ -61,7 +61,7 @@ def waves(directions, order):
 
 def scattered(folder, incident, tile):
     nr = len(incident)
-    out = np.empty_like(incident)
+    out = np.zeros_like(incident)  # modes outside a restricted basis have zero scattered field
     # A physical block and its mirror have the same coefficients. Apply both
     # sets of incident waves while each column tile is resident.
     for _, group in groupby(blocks(folder), key=lambda entry: getattr(entry[2], 'filename', id(entry[2]))):
