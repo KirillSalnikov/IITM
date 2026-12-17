@@ -33,13 +33,15 @@ def so3_ram(L, native=False, single_incident=False, vertical_pairs=False):
     bytes_per_pair = 32 if native and single_incident else 64
     pairs = sum(c*c for c in counts)
     if vertical_pairs:
-        if not native or single_incident:
-            raise ValueError("Vertical pairing requires both native incident polarizations")
+        if not native:
+            raise ValueError("Vertical pairing requires native blocks")
         # Only v = m_out - m_in >= 0 is stored. The unpaired diagonal
         # has L modes for m=0 and L-|m|+1 for each nonzero m.
         same_m = L*L + 2*sum(j*j for j in range(1, L+1))
         pairs = (pairs+same_m)//2
-    return (input_bytes+bytes_per_pair*pairs+192*L**2*q
+    # D6h reconstructs the first diagonal helicity block from the second.
+    dm = 128 if single_incident and vertical_pairs else 192
+    return (input_bytes+bytes_per_pair*pairs+dm*L**2*q
             +4096*L*q + 8*(2*L+1)*(2*(2*L//6)+1)*L + 1*GIB)
 
 

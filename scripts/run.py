@@ -13,7 +13,7 @@ from pathlib import Path
 import subprocess
 import time
 import numpy as np
-from average import average, supports_native_blocks, check_native_order
+from average import average, supports_native_blocks, supports_d6h_pairs, check_native_order
 from refinement import (GIB, accuracy_flags, accuracy_options, adaptive_grids, passes, available_ram,
                         worker_ram, so3_ram, mode_counts, cpu_workers)
 import math
@@ -481,6 +481,7 @@ def converged(comparison):
 
 def automatic_case(args, root, options):
     native = supports_native_blocks(bin_dir / "compact_so3")
+    paired = native and supports_d6h_pairs(bin_dir / "compact_so3")
     ram = available_ram()
     budget = min(args.average_gib * GIB, ram or math.inf)
     qualified, cases, comparisons = [], [], []
@@ -488,7 +489,7 @@ def automatic_case(args, root, options):
     reason = "angular_order_limit"
     for case in adaptive_grids(args.ka, options):
         l, _, nt = case
-        if so3_ram(l, native) > budget:
+        if so3_ram(l, native, single_incident=paired, vertical_pairs=paired) > budget:
             reason = "average_memory_limit"
             break
         workers = args.cpu_workers or cpu_workers(args.device, args.ka, l, nt)

@@ -2,7 +2,7 @@
 ! Upstream commit a0c982121cf9ac352531f4816639a07d814385bd.
 module bem_mstm_constants
 implicit none
-real(8), allocatable :: bcof(:,:),fnr(:)
+real(8), allocatable :: bcof(:,:),fnr(:),invfnr(:)
 integer :: initialized_order=0
 contains
 subroutine init(n)
@@ -11,11 +11,12 @@ integer::nbc,i,j,last_sum
 if(n<=initialized_order)return
 initialized_order=n
 nbc=2*n+4
-if(allocated(bcof))deallocate(bcof,fnr)
-allocate(bcof(0:nbc,0:nbc),fnr(0:2*nbc))
+if(allocated(bcof))deallocate(bcof,fnr,invfnr)
+allocate(bcof(0:nbc,0:nbc),fnr(0:2*nbc),invfnr(1:2*nbc))
 fnr(0)=0d0
 do i=1,2*nbc
  fnr(i)=sqrt(dble(i))
+ invfnr(i)=1d0/fnr(i)
 enddo
 ! vcfunc couples degrees at most n and n/2 in the SO(3) contraction.
 ! Entries beyond their largest seed (2*(n+n/2)+1) are never read.
@@ -38,6 +39,94 @@ module bem_mstm_special
 use bem_mstm_constants
 implicit none
 contains
+! The two angular momenta are constant throughout a panel. Only the
+! magnetic orders change. Split 1/alpha(j) into a degree factor and
+! sqrt(j+M)*sqrt(j-M), with M=m+k. gamma(j) = 1/alpha(j-1).
+subroutine panel_factors(n,l,f)
+ integer,intent(in)::n,l
+ real(8),intent(out)::f(3,0:*)
+ integer::j
+ do j=abs(n-l)+1,n+l
+    f(1,j)=2*j*fnr(2*j+1)*fnr(2*j-1)/(fnr(n-l+j)*fnr(l-n+j)*fnr(n+l-j+1)*fnr(n+l+j+1))
+    f(2,j)=1d0/f(1,j)
+    f(3,j)=0.5d0/(dble(j)*max(1,j-1))
+ enddo
+end subroutine
+
+! Same two-endpoint normalization as matched_coupling, with no division
+! in either recurrence. The inner sums only use lo:hi, including at a pole.
+subroutine panel_coupling(m,n,k,l,f,v)
+ integer,intent(in)::m,n,k,l
+ real(8),intent(in)::f(3,0:*)
+ real(8),intent(out)::v(0:n+l)
+ integer::lo,hi,p,j,mk
+ real(8)::up(0:n+l),b,r,ratio,center,shift,dx,prev,cur,peak,pair
+ mk=m+k
+ hi=n+l
+ lo=max(abs(n-l),abs(mk))
+ if(initialized_order<=512)then
+!   The bounded binomial seeds are available. Match the switching
+!   criterion in vcfunc and reuse its lower endpoint recurrence.
+    v(hi)=bcof(n+m,l+k)*bcof(n-m,l-k)/bcof(n+n,l+l)
+    if(lo==hi)return
+    v(hi-1)=v(hi)*(l*m-k*n)*fnr(2*hi-1)/fnr(l)/fnr(n)/fnr(hi+mk)/fnr(hi-mk)
+    peak=abs(v(hi))+abs(v(hi-1))
+    shift=dble(mk)*(l-n)*(l+n+1)
+    dx=dble(m-k)
+    do j=hi,lo+2,-1
+       b=(dx*j*(j-1)+shift)*f(3,j)
+       prev=f(2,j)*fnr(j+mk)*fnr(j-mk)
+       cur=f(1,j-1)*invfnr(j+mk-1)*invfnr(j-mk-1)
+       v(j-2)=(b*v(j-1)-prev*v(j))*cur
+       if(mod(hi-j,2)==1)then
+          pair=abs(v(j-2))+abs(v(j-1))
+          peak=max(peak,pair)
+          if(pair<.01d0*peak)then
+             if(j-2>lo)call vcfuncuprec(m,n,k,l,j-3,v)
+             exit
+          endif
+       endif
+    enddo
+    return
+ endif
+ v(hi)=1d0
+ if(lo==hi)return
+ v(hi-1)=dble(l*m-k*n)*fnr(2*hi-1)/(fnr(l)*fnr(n)*fnr(hi+mk)*fnr(hi-mk))
+ if(hi-lo>1)then
+    center=dble(n)*(n+1)+dble(l)*(l+1)+2d0*m*k
+    p=max(lo+1,min(hi-1,nint(sqrt(center+.25d0)-.5d0)))
+    shift=dble(mk)*(l-n)*(l+n+1)
+    dx=dble(m-k)
+    prev=f(2,hi)*fnr(hi+mk)*fnr(hi-mk)
+    do j=hi,p+1,-1
+       b=(dx*j*(j-1)+shift)*f(3,j)
+       cur=f(1,j-1)*invfnr(j+mk-1)*invfnr(j-mk-1)
+       v(j-2)=(b*v(j-1)-prev*v(j))*cur
+       if(abs(v(j-2))>1d100)v(j-2:hi)=v(j-2:hi)*1d-100
+       prev=f(2,j-1)*fnr(j+mk-1)*fnr(j-mk-1)
+    enddo
+    up(lo)=1d0
+    j=lo+1
+    b=merge(dx*0.5d0,(dx*j*(j-1)+shift)*f(3,j),j==1)
+    up(j)=b*f(1,j)*invfnr(j+mk)*invfnr(j-mk)
+    do j=lo+2,p
+       b=(dx*j*(j-1)+shift)*f(3,j)
+       prev=f(2,j-1)*fnr(j+mk-1)*fnr(j-mk-1)
+       cur=f(1,j)*invfnr(j+mk)*invfnr(j-mk)
+       up(j)=cur*(b*up(j-1)-prev*up(j-2))
+       if(abs(up(j))>1d100)up(lo:j)=up(lo:j)*1d-100
+    enddo
+    r=1d0/max(abs(up(p-1)),abs(up(p)))
+    up(lo:p)=up(lo:p)*r
+    r=1d0/max(abs(v(p-1)),abs(v(p)))
+    v(p-1:hi)=v(p-1:hi)*r
+    ratio=dot_product(up(p-1:p),v(p-1:p))/dot_product(up(p-1:p),up(p-1:p))
+    v(lo:p-1)=ratio*up(lo:p-1)
+ endif
+ r=1d0/sqrt(dot_product(v(lo:hi),v(lo:hi)))
+ v(lo:hi)=v(lo:hi)*r
+end subroutine
+
 ! Two endpoint recursions meet in the oscillatory region. Fix their
 ! relative sign at two adjacent degrees (one may be a node), and use
 ! sum_J |<n m,l k|J,m+k>|^2=1 for the normalization.

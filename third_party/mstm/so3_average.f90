@@ -26,9 +26,9 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
          integer,optional,intent(in)::azimuth_limit
          integer::mcap
          logical,optional,intent(in)::compact_rows,mirror_polarization,vertical_pairs
-         logical::single_incident,paired,progress
+         logical::single_incident,paired,progress,d6h
          character(16)::progress_env
-         integer::vfirst,step,npositive,partner
+         integer::vfirst,step,npositive,partner,ku0
          procedure(degree_reader),optional::read_degree
          character(*),optional,intent(in)::input_path
          complex(BEM_SO3_STORAGE_KIND),optional,intent(inout)::tc(:,:,:,:)
@@ -48,7 +48,7 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
          integer(8),allocatable::degree_offset(:,:,:)
          complex(8),allocatable::packed_degree(:,:,:),conjpanel(:,:,:,:,:)
          complex(8)::sum1,sum2
-         real(8)::coupling(nodr)
+         real(8)::coupling(nodr),factors(3,0:3*nodr)
 #endif
          call get_environment_variable('IITM_SO3_PROGRESS',progress_env)
          progress=trim(progress_env)=='1'
@@ -58,11 +58,13 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
          if(present(mirror_polarization))single_incident=mirror_polarization
          if(single_incident.and.(.not.present(read_degree).or.modulo(cyclic_order,2)/=0)) &
            error stop "mirror polarization requires native even-order sectors"
-         if(paired.and.(single_incident.or..not.present(read_degree).or.cyclic_order/=6)) &
-           error stop 'vertical pairing requires native dual-polarization C6v blocks'
+         if(paired.and.(.not.present(read_degree).or.cyclic_order/=6)) &
+           error stop 'vertical pairing requires native sixfold blocks'
+         d6h=paired.and.single_incident
+         ku0=merge(2,1,d6h)
          mcap=nodr
          if(present(azimuth_limit))then
-            if(azimuth_limit>0.and..not.paired)error stop 'restricted basis requires vertical pairing'
+            if(azimuth_limit>0.and.(.not.paired.or.d6h))error stop 'restricted basis requires vertical pairing'
             if(azimuth_limit>0)mcap=min(nodr,azimuth_limit)
          endif
          nodrw=2*nodr
@@ -106,7 +108,7 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
 !$omp end parallel do
          endif
 
-         allocate(dm(nodr,nodr,2,2,3,-nodr-1:nodr+1))
+         allocate(dm(nodr,nodr,2,2,ku0:3,-nodr-1:nodr+1))
          allocate(panel(nodr,2,2,-nodr-1:nodr+1,batch),am(2,2,nodr,batch))
 #ifdef IITM_BLAS_SO3
          allocate(conjpanel(nodr,2,2,-nodr-1:nodr+1,batch))
@@ -175,20 +177,23 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
                if(last<vfirst)cycle
             endif
 #endif
-            step=merge(batch/2,batch,paired)
+            step=merge(batch/2,batch,paired.and..not.d6h)
             do first=vfirst,last,step*cyclic_order
                npositive=min(step,(last-first)/cyclic_order+1)
                nv=npositive
-               if(paired)nv=2*npositive-merge(1,0,first==0)
+               if(paired.and..not.d6h)nv=2*npositive-merge(1,0,first==0)
 !              Reuse the second coupling coefficient across all v in a batch.
 #ifdef IITM_BLAS_SO3
-!$omp parallel do schedule(dynamic) private(slot,v,t,tn,l,m,k,u,lo,hi,vc,am,kl,fl,sum1,sum2,coupling,partner)
+!$omp parallel do schedule(dynamic) private(slot,v,t,tn,l,m,k,u,lo,hi,vc,am,kl,fl,sum1,sum2,coupling,partner,factors)
 #else
 !$omp parallel do schedule(dynamic) private(slot,v,t,tn,l,m,k,u,lo,hi,vc,am,kl,fl)
 #endif
                do n=max(1,w-nodr),nodr
                   lo=max(1,abs(w-n))
                   hi=min(nodr,w+n)
+#ifdef IITM_BLAS_SO3
+                  if(paired)call panel_factors(w,n,factors)
+#endif
                   am(:,:,lo:hi,1:npositive)=0d0
                   do slot=1,npositive
                      v=first+(slot-1)*cyclic_order
@@ -197,7 +202,15 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
 !                       Skip the empty sum before seeding the recurrence.
                         if(abs(v-t)>min(hi,mcap))cycle
                         tn=n*(n+1)+t
-                        call vcfunc(v,w,-t,n,vc)
+#ifdef IITM_BLAS_SO3
+                        if(paired)then
+                           call panel_coupling(v,w,-t,n,factors,vc)
+                        else
+#endif
+                           call vcfunc(v,w,-t,n,vc)
+#ifdef IITM_BLAS_SO3
+                        endif
+#endif
 #ifdef IITM_BLAS_SO3
                         if(single_incident)then
                           do l=max(lo,abs(v-t)),hi
@@ -219,7 +232,7 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
 #ifdef IITM_BLAS_SO3
 !                    ip = mod(l + n + op,2) for the native mirror-parity sectors.
 !                    This sign is constant throughout the sum over azimuth t.
-                  if(single_incident)then
+                  if(single_incident.and..not.d6h)then
                     do slot=1,nv
                       do l=lo,hi
                         fl=merge(1d0,-1d0,modulo(l+n,2)==1)
@@ -229,11 +242,24 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
                     enddo
                   endif
 #endif
-                  do k=1,2
+!                 Let P denote panel(n,p,k,u,v). Horizontal parity and
+!                 C(w,-a;n,-b|l)=(-1)^(w+n+l) C(w,a;n,b|l) imply
+!                 P(p,1,-u,v)=(-1)^(w+p) P(p,2,u,v). Vertical reflection
+!                 then gives P(p,k,u,-v)=(-1)^w P(p,k,u,v). Their outer
+!                 products agree, so only k=2 and v>=0 need contraction.
+                  do k=ku0,2
                      do m=-n,n
                         u=m-(2*k-3)
                         if(abs(u)>w)cycle
-                        call vcfunc(-u,w,m,n,vc)
+#ifdef IITM_BLAS_SO3
+                        if(paired)then
+                           call panel_coupling(-u,w,m,n,factors,vc)
+                        else
+#endif
+                           call vcfunc(-u,w,m,n,vc)
+#ifdef IITM_BLAS_SO3
+                        endif
+#endif
 #ifdef IITM_BLAS_SO3
                         do l=lo,hi
                            coupling(l)=-(-1)**l*vc(l)/dble(2*l+1)
@@ -251,7 +277,10 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
 !                          Reversing all orders in the two CG factors gives
 !                          the same (-1)^(w+n+l) twice. Only the outgoing
 !                          polarization sign survives. v=0 is not doubled.
-                           if(paired.and.(first/=0.or.slot>1))then
+                           if(d6h)then
+!                            GEMM doubles each v pair. The v=0 term is unique.
+                             if(first==0.and.slot==1)conjpanel(n,:,k,u,slot)=0.5d0*conjpanel(n,:,k,u,slot)
+                           else if(paired.and.(first/=0.or.slot>1))then
                              partner=npositive+slot-merge(1,0,first==0)
                              panel(n,1,3-k,-u,partner)=-panel(n,1,k,u,slot)
                              panel(n,2,3-k,-u,partner)= panel(n,2,k,u,slot)
@@ -274,9 +303,10 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
 !$omp end parallel do
 !              Each u owns a disjoint slice. Keep n1 contiguous in the outer
 !              products and accumulate directly into one shared tensor.
-!$omp parallel do schedule(dynamic) private(ku,ik,ik1,ns,n1s,p,p1,n,n1,slot,a)
+!$omp parallel do schedule(dynamic) private(ku,ik,ik1,ns,n1s,p,p1,n,n1,slot,a,partner)
                do u=-min(w,nodr+1),min(w,nodr+1)
-                  do ku=1,3
+                  do ku=ku0,3
+                     if(d6h.and.ku==3.and.u<0)cycle
                      ik=merge(1,2,ku==1)
                      ik1=merge(2,1,ku==2)
                      ns=max(1,w-nodr,abs(u+2*ik-3))
@@ -285,12 +315,22 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
                         do p1=1,2
 #ifdef IITM_BLAS_SO3
                            if(ns<=nodr.and.n1s<=nodr)then
+                             a=dcmplx(-2*w-1)
+                             partner=u
+                             if(d6h)then
+                                a=2d0*a
+                                if(ku==3)then
+                                   partner=-u
+                                   ik1=2
+                                   if(mod(w+p1,2)==1)a=-a
+                                endif
+                             endif
 #ifdef SCIPY_BLAS
-                             call scipy_zgemm('N','T',nodr-n1s+1,nodr-ns+1,nv,dcmplx(-2*w-1), &
+                             call scipy_zgemm('N','T',nodr-n1s+1,nodr-ns+1,nv,a, &
 #else
-                             call zgemm('N','T',nodr-n1s+1,nodr-ns+1,nv,dcmplx(-2*w-1), &
+                             call zgemm('N','T',nodr-n1s+1,nodr-ns+1,nv,a, &
 #endif
-                               conjpanel(n1s,p1,ik1,u,1),ldpanel,panel(ns,p,ik,u,1),ldpanel, &
+                               conjpanel(n1s,p1,ik1,partner,1),ldpanel,panel(ns,p,ik,u,1),ldpanel, &
                                (1d0,0d0),dm(n1s,ns,p1,p,ku,u),nodr)
                            endif
 #else
@@ -320,6 +360,18 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
          deallocate(degree_offset,conjpanel)
 #endif
          deallocate(am,panel)
+!        The opposite cross-helicity block is the signed adjoint.
+         if(d6h)then
+!$omp parallel do schedule(static) private(p,p1)
+            do u=1,nodr+1
+               do p=1,2
+                  do p1=1,2
+                     dm(:,:,p1,p,3,-u)=(-1)**(p+p1)*conjg(transpose(dm(:,:,p,p1,3,u)))
+                  enddo
+               enddo
+            enddo
+!$omp end parallel do
+         endif
          allocate(fm(3,nodr,2,nodr,2))
             aw=0.d0
             bw=0.d0
@@ -341,7 +393,7 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
                   enddo
                enddo
                do u=-nodr-1,nodr+1
-                  do k=-1,1,2
+                  do k=2*ku0-3,1,2
                      m=u+k
                      ik=(k+1)/2+1
                      ns=max(1,abs(m))
@@ -387,6 +439,15 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
                   n1max=min(w+n,nodr)
                   call vcfunc(1,n,0,w,vc)
                   do n1=n1s,n1e
+!                    Substitute -u for u in the k=-1 sum and reflect
+!                    its final coupling. This also removes dm(:,:,:,:,1,:).
+                     if(d6h)then
+                        do p=1,2
+                           do p1=1,2
+                              fm(1,n,p,n1,p1)=(-1)**(p+p1+n+n1+w)*fm(2,n,p,n1,p1)
+                           enddo
+                        enddo
+                     endif
                      fl=2.d0*in*vc(n1)*fnr(w+w+1)/fnr(n1+n1+1)
                      i=mod(n+n1-w,2)+1
                      do p=1,2

@@ -1,6 +1,6 @@
 program high_order_so3
   use bem_mstm_constants, only: init
-  use bem_mstm_special, only: vcfunc
+  use bem_mstm_special, only: vcfunc, panel_factors, panel_coupling
   use bem_mstm_average, only: scattering_rotations
   use ieee_arithmetic, only: ieee_is_finite
   implicit none
@@ -15,7 +15,15 @@ program high_order_so3
        .006943830248894637d0,.0073719283040107764d0]
   ! The projected bullet uses orders through 440, hence 880 in SO(3).
   ! Check the large coupled degrees as well as the independent values below.
+  call init(512)
+  call check_panel(256,256,-256,256)
+  call check_panel(0,0,1,1)
+  call check_panel(0,123,0,123)
+  call check_panel(61,188,-138,202)
   call init(880)
+  call check_panel(156,880,-167,440)
+  call check_panel(0,440,0,440)
+  call check_panel(494,554,143,174)
   block
     real(8) :: extended(0:1320), angular(4,0:880)
     call vcfunc(156,880,-167,440,extended)
@@ -32,4 +40,16 @@ program high_order_so3
   call scattering_rotations(.123d0,600,rot)
   if (.not.all(ieee_is_finite(rot)).or.maxval(abs(rot(:,600)-expected))>3d-12) &
        error stop "incorrect high-order rotation functions"
+contains
+  subroutine check_panel(m,n,k,l)
+    integer,intent(in)::m,n,k,l
+    integer::lo
+    real(8)::ref(0:n+l),actual(0:n+l),factors(3,0:n+l)
+    lo=max(abs(n-l),abs(m+k))
+    call vcfunc(m,n,k,l,ref)
+    call panel_factors(n,l,factors)
+    call panel_coupling(m,n,k,l,factors,actual)
+    if(.not.all(ieee_is_finite(actual(lo:))).or.maxval(abs(actual(lo:)-ref(lo:)))>1.d-11) &
+       error stop "panel changed the angular coupling"
+  end subroutine
 end program

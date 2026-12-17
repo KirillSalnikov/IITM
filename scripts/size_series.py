@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import numpy as np
 from refinement import (GIB, grids, mode_counts, so3_ram, available_ram, worker_ram, cpu_workers,
                         accuracy_flags, accuracy_options, adaptive_grids, passes)
-from average import supports_native_blocks
+from average import supports_native_blocks, supports_d6h_pairs
 from run import bin_dir, converged, difference, run_case, write
 
 WAVELENGTH = 0.532
@@ -24,7 +24,7 @@ INDEX = 1.3116
 
 
 
-def starting_grids(cases, last_sizes, coarse_started, average_gib, native=False, root=None):
+def starting_grids(cases, last_sizes, coarse_started, average_gib, native=False, root=None, paired=False):
     """Start at the middle grid when both preceding sizes required their finest grid.
 
     A successful middle/fine pair is sufficient evidence to try it again.
@@ -33,7 +33,7 @@ def starting_grids(cases, last_sizes, coarse_started, average_gib, native=False,
     if len(cases) != 3 or coarse_started or len(last_sizes) < 2:
         return cases
     last_order = cases[-1][0]
-    if last_order > 256 or so3_ram(last_order, native) > average_gib * GIB:
+    if last_order > 256 or so3_ram(last_order, native, paired, paired) > average_gib * GIB:
         return cases
     for row in last_sizes[-2:]:
         if (row.get('state') not in ('average_checked_1pct', 'average_computed_refinement_open')
@@ -91,6 +91,10 @@ def run_node(root, row, qualified, args, last_sizes):
 
 
 def run_node_grids(root, row, qualified, args, last_sizes, folder, average_pool):
+    paired = getattr(args, "d6h_pairs", False)
+    def mean_ram(order):
+        return so3_ram(order, args.native_blocks, single_incident=paired, vertical_pairs=paired)
+
     identity=folder/'physical.json'
     physical_params={k:row[k] for k in ('radius_eq_um','ka_eq','height_um','flat_to_flat_um')}
     if identity.exists() and read_json(identity)!=physical_params:
@@ -119,7 +123,7 @@ def run_node_grids(root, row, qualified, args, last_sizes, folder, average_pool)
     else:
         cases = grids(x)
         first = folder / 'L{}-r{}-t{}'.format(*cases[0])
-        cases = starting_grids(cases, last_sizes, first.exists(), args.average_gib, args.native_blocks, root)
+        cases = starting_grids(cases, last_sizes, first.exists(), args.average_gib, args.native_blocks, root, paired)
     streak = 0
     for level, case in enumerate(cases):
         L,nr,nt=case
@@ -139,7 +143,7 @@ def run_node_grids(root, row, qualified, args, last_sizes, folder, average_pool)
                 break
             if ram:
                 opts.cpu_workers = min(opts.cpu_workers, ram//per_worker-host_gpu_worker)
-        matrix_only = L>256 or so3_ram(L, args.native_blocks)>args.average_gib*GIB
+        matrix_only = L>256 or mean_ram(L)>args.average_gib*GIB
         if policy and matrix_only:
             row['reason'] = 'average_memory_limit' if L <= 256 else 'angular_order_limit'
             break
@@ -181,8 +185,8 @@ def run_node_grids(root, row, qualified, args, last_sizes, folder, average_pool)
                     and not matrix_only):
                 next_L, _, next_nt = cases[1]
                 next_workers = cpu_workers(device, x, next_L, next_nt)
-                if (next_L <= 256 and so3_ram(next_L, True) <= args.average_gib*GIB
-                        and so3_ram(L, True) + (1+next_workers)*worker_ram(next_L, next_nt, opts.layer_rule) < available_ram()):
+                if (next_L <= 256 and mean_ram(next_L) <= args.average_gib*GIB
+                        and mean_ram(L) + (1+next_workers)*worker_ram(next_L, next_nt, opts.layer_rule) < available_ram()):
                     background = average_pool
             pending = previous if isinstance(previous, Future) else None
             data=run_case(list(case),SimpleNamespace(**vars(opts)),folder,qualified,background,pending)
@@ -318,6 +322,7 @@ def main(argv=None, auto_default=False):
     if args.total_threads is not None and args.total_threads < 1:
         parser.error("thread budget must be positive")
     args.native_blocks = supports_native_blocks(bin_dir / "compact_so3")
+    args.d6h_pairs = args.native_blocks and supports_d6h_pairs(bin_dir / "compact_so3")
     max_radius=args.radius_max if args.radius_max is not None else args.keq_max*args.wavelength/(2*math.pi)
     if not math.isfinite(max_radius) or not 0<args.radius_min<max_radius or args.count<2:
         parser.error('invalid size span or node count')

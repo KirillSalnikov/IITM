@@ -14,7 +14,7 @@ import time
 import numpy as np
 
 from staged_column import ROOT, promote, saved_layer, restricted_count
-from average import native_order_limit, supports_c6v_pairs
+from average import native_order_limit, supports_c6v_pairs, supports_d6h_pairs
 from average_order import average_order
 from refinement import available_ram, so3_ram, restricted_ram
 from run import acquire_gpu, gpu_processes, write
@@ -316,7 +316,7 @@ def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cu
         finally:
             cancelled.set()
 
-    paired = both and supports_c6v_pairs(ROOT / "build/compact_so3")
+    paired = (supports_c6v_pairs if both else supports_d6h_pairs)(ROOT / "build/compact_so3")
     ram = available_ram()
     needed = restricted_ram(order_avg, cap) if cap else so3_ram(order_avg, True, not both, vertical_pairs=paired)
     while ram and ram < needed:

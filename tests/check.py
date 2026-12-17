@@ -178,6 +178,50 @@ def check_native_average(folder):
     np.testing.assert_allclose(diagnostics, reference_diagnostics, rtol=2e-13, atol=1e-14)
 
 
+def check_d6h_average(folder):
+    """Check all 16 raw entries, before reciprocity and mirror projection."""
+    binary = here / "compact_so3"
+    source = folder / "split"
+    angles = np.arange(181.)
+    theta = folder / "d6h_theta"
+    np.deg2rad(angles).tofile(theta)
+    def contract(layout):
+        path = folder / (layout + ".raw")
+        subprocess.run(
+            [binary, "12", "181", source, theta, path, "6", layout],
+            env=dict(os.environ, OMP_NUM_THREADS="2"), check=True,
+        )
+        return np.fromfile(path).reshape(181, 4, 4)
+    reference = contract("iitm-blocks")
+    fast = contract("iitm-d6h-pairs")
+    assert np.max(abs(fast-reference)/reference[:, 0, 0, None, None]) < 2e-11
+    def read_average(paired):
+        checks = {}
+        value = so3.average(source, .532, binary, 2, angles, checks, allow_d6h=paired)
+        with np.load(source / "mueller.npz") as f:
+            return f["mueller_um2_per_sr"], [value, *checks.values()]
+    with patch.dict(os.environ, IITM_SO3_REFERENCE="0"):
+        assert so3.supports_d6h_pairs(binary)
+        old, before = read_average(False)
+        new, after = read_average(True)
+        np.testing.assert_allclose(after, before, rtol=2e-12, atol=1e-13)
+        np.testing.assert_allclose(new, old, rtol=2e-11, atol=1e-13)
+        # Break the vertical symmetry in a temporary self-conjugate sector.
+        # The automatic path must preserve the perturbation and use both signs.
+        path = source / "s0p0.bin"
+        with path.open("rb") as f:
+            header = f.readline() + f.readline()
+            values = np.fromfile(f, np.complex128)
+        values[5] += .003 + .001j  # l=6, m=-6 in the first column
+        with path.open("wb") as f:
+            f.write(header)
+            values.tofile(f)
+        old, before = read_average(False)
+        new, after = read_average(True)
+        np.testing.assert_array_equal(new, old)
+        np.testing.assert_array_equal(after, before)
+
+
 def check_accuracy_cli(folder):
     import json
     import run
@@ -463,6 +507,7 @@ if __name__ == "__main__":
         handoff = handoff_error(folder)
         compact = compact_error(folder)
         check_native_average(folder)
+        check_d6h_average(folder)
         check_accuracy_cli(folder)
         check_series_grid_choice(folder/"grid-selection")
         check_series_restart(folder)

@@ -4,6 +4,9 @@
 module iitm_block_input
 implicit none
 integer :: azimuth_limit=0
+! Native D6h: collect the optical checks on the same pass as the contraction.
+real(8) :: power=0d0,extinction=0d0,energy_defect=0d0,passivity_defect=0d0
+character(4096) :: report_path=''
 logical :: both_polarizations=.false.,vertical_pairs=.false.
 contains
 subroutine read_line(unit,line)
@@ -27,7 +30,9 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
  complex(8),intent(in)::phase(:)
  complex(8),intent(out)::coeff(:,:,:)
  integer::s,p,unit,ell,az,nm,expected,i,j,first,cols,mirror,sgn,t,m,vq,op,ip
- integer::saved_order,nr,ntheta,sector,parity,done
+ integer::saved_order,nr,ntheta,sector,parity,done,row,col,width
+ logical::d6h,self_mirror,broken
+ real(8)::column_power,forward,defect,multiplicity
  integer(8)::pos,bytes,idx
  integer,allocatable::degree(:),azimuth(:),pol(:)
  real(8)::ka,aspect
@@ -38,6 +43,7 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
  integer::grid(2)
  complex(8),allocatable::tile(:,:)
  complex(8)::z
+ d6h=vertical_pairs.and..not.both_polarizations
  bullet_tag='IITMBUL3'
  theta_tag='IITMBUL4'
  if(azimuth_limit>0)then
@@ -53,7 +59,9 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
    enddo
   enddo
   if(both_polarizations)expected=2*expected
-  allocate(degree(expected),azimuth(expected),pol(expected),tile(expected,32))
+  self_mirror=d6h.and.(s==0.or.s==3)
+  width=merge(max(32,order/3+1),32,self_mirror)
+  allocate(degree(expected),azimuth(expected),pol(expected),tile(expected,width))
   i=0
   do ell=1,order
    do az=-ell,ell
@@ -87,9 +95,54 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
    if(saved_order/=order.or.nm/=expected.or.sector/=s.or.parity/=p.or.done/=nr.or. &
       bytes-pos+1/=16_8*nm*nm)error stop 'incomplete or inconsistent block'
    if(.not.both_polarizations)pol=modulo(degree+azimuth+p,2)
-   do first=1,nm,32
-    cols=min(32,nm-first+1)
+   first=1
+   do while(first<=nm)
+    cols=min(width,nm-first+1)
+    if(self_mirror.and.first+cols<=nm)then
+!      Keep the two columns at +/-m in a single tile, even across a
+!      32-column boundary. No degree contains more than order/3+1 modes.
+       do while(degree(first+cols-1)==degree(first+cols))
+          cols=cols-1
+          if(cols==0)error stop 'insufficient mirror tile width'
+       enddo
+    endif
     read(unit)tile(:,1:cols)
+    if(d6h)then
+       broken=.false.
+       multiplicity=merge(1d0,2d0,self_mirror)
+!$omp parallel do schedule(static) private(column_power,forward,defect,col,row,i,z) &
+!$omp& reduction(+:power,extinction) reduction(max:energy_defect,passivity_defect) reduction(.or.:broken)
+       do j=1,cols
+          column_power=0d0
+          do i=1,nm
+             z=tile(i,j)
+             column_power=column_power+real(z)**2+aimag(z)**2
+          enddo
+          col=first+j-1
+          forward=real(tile(col,j))
+          defect=(column_power+forward)/(1d0+column_power)
+          power=power+multiplicity*column_power
+          extinction=extinction-multiplicity*forward
+          energy_defect=max(energy_defect,abs(defect))
+          passivity_defect=max(passivity_defect,defect)
+          if(self_mirror.and.azimuth(col)>=0)then
+!            In sectors 0,3 the reflected index differs by -2*m/6.
+!            A full-sector solve may lack this exact symmetry. In that
+!            case the caller can retry the original two-sided algorithm.
+             do i=1,nm
+                row=i-azimuth(i)/3
+                z=tile(row,j-azimuth(col)/3)
+                if(pol(i)/=pol(col))z=-z
+                if(z/=tile(i,j))broken=.true.
+             enddo
+          endif
+       enddo
+!$omp end parallel do
+       if(broken)then
+          if(len_trim(report_path)>0)stop 3,quiet=.true.
+          error stop 'D6h mirror mismatch, use iitm-blocks'
+       endif
+    endif
 !$omp parallel do schedule(static) private(j,mirror,sgn,t,m,vq,op,ip,idx,z)
     do i=1,nm
      do j=first,first+cols-1
@@ -118,6 +171,7 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
      enddo
     enddo
 !$omp end parallel do
+    first=first+cols
    enddo
    close(unit)
   enddo
@@ -127,7 +181,8 @@ end subroutine
 end module
 program bem_so3
 use bem_mstm_average
-use iitm_block_input, only: read_blocks,both_polarizations,vertical_pairs,azimuth_limit
+use iitm_block_input, only: read_blocks,both_polarizations,vertical_pairs,azimuth_limit, &
+     report_path,power,extinction,energy_defect,passivity_defect
 implicit none
 logical::compact,native
 integer::n,nt,blk,j,cyclic,rows,l,m
@@ -141,6 +196,7 @@ if(trim(arg)=='--workspace')then
 #ifdef IITM_BLAS_SO3
  write(*,'(A)') 'iitm_blocks 1'
  write(*,'(A)') 'iitm_c6v_pairs 1'
+ write(*,'(A)') 'iitm_d6h_pairs 1'
  write(*,'(A)') 'iitm_native_max_order 300'
  write(*,'(A)') 'iitm_c6v_restricted 440 8'
 #endif
@@ -155,12 +211,14 @@ if(cyclic<1)error stop "invalid symmetry order"
 call get_command_argument(7,arg);compact=trim(arg)=='compact'
 native=.false.
 #ifdef IITM_BLAS_SO3
-vertical_pairs=trim(arg)=='iitm-c6v-pairs'
-both_polarizations=vertical_pairs.or.trim(arg)=='iitm-c6v'
-native=trim(arg)=='iitm-blocks'.or.both_polarizations
+vertical_pairs=trim(arg)=='iitm-c6v-pairs'.or.trim(arg)=='iitm-d6h-pairs'
+both_polarizations=trim(arg)=='iitm-c6v-pairs'.or.trim(arg)=='iitm-c6v'
+native=trim(arg)=='iitm-blocks'.or.both_polarizations.or.vertical_pairs
 #endif
-if(command_argument_count()>7)then
- if(.not.vertical_pairs)error stop 'azimuth limit requires native C6v pairs'
+if(command_argument_count()>7.and.trim(arg)=='iitm-d6h-pairs')then
+ call get_command_argument(8,report_path)
+else if(command_argument_count()>7)then
+ if(.not.(vertical_pairs.and.both_polarizations))error stop 'azimuth limit requires native C6v pairs'
  call get_command_argument(8,file);read(file,*)azimuth_limit
  if(azimuth_limit<3.or.azimuth_limit>440)error stop 'invalid azimuth limit'
 endif
@@ -204,4 +262,9 @@ call get_command_argument(5,file)
 open(10,file=trim(file),access='stream',form='unformatted',status='replace')
 write(10)mueller
 close(10)
+if(len_trim(report_path)>0)then
+ open(10,file=trim(report_path),status='replace',action='write')
+ write(10,*)power,extinction,energy_defect,passivity_defect
+ close(10)
+endif
 end program

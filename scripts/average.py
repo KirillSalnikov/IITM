@@ -85,6 +85,13 @@ def supports_c6v_pairs(binary):
     return "iitm_c6v_pairs 1" in result.stdout.splitlines()
 
 
+def supports_d6h_pairs(binary):
+    if os.environ.get("IITM_SO3_REFERENCE") == "1":
+        return False
+    result = subprocess.run([binary, "--workspace"], capture_output=True, text=True, check=True)
+    return "iitm_d6h_pairs 1" in result.stdout.splitlines()
+
+
 def native_order_limit(binary):
     result = subprocess.run([binary, "--workspace"], capture_output=True, text=True, check=True)
     for line in result.stdout.splitlines():
@@ -93,7 +100,7 @@ def native_order_limit(binary):
     return 256
 
 
-def check_native_order(order, binary, *, both=False):
+def check_native_order(order, binary, *, both=False, allow_d6h=True):
     if order <= 256:
         return
     limit = native_order_limit(binary)
@@ -102,14 +109,15 @@ def check_native_order(order, binary, *, both=False):
     from refinement import available_ram, so3_ram
     if both and not supports_c6v_pairs(binary):
         raise ValueError("Rebuild compact_so3 for native C6v orders above 256")
-    required = so3_ram(order, native=True, single_incident=not both, vertical_pairs=both)
+    paired = both or (allow_d6h and supports_d6h_pairs(binary))
+    required = so3_ram(order, native=True, single_incident=not both, vertical_pairs=paired)
     available = available_ram()
     if available and required > available:
         raise MemoryError(f"Analytic order {order} needs approximately {required/2**30:.1f} GiB; "
                           f"{available/2**30:.1f} GiB available")
 
 
-def average(folder, wavelength, binary, threads, angles, diagnostics=None):
+def average(folder, wavelength, binary, threads, angles, diagnostics=None, *, allow_d6h=True):
     with tempfile.TemporaryDirectory(dir=folder, prefix="mstm-") as name:
         tmp = Path(name)
         info = json.loads((folder/"mesh.json").read_text()) if (folder/"mesh.json").exists() else None
@@ -127,6 +135,9 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
                         raise ValueError("Rebuild compact_so3 for the restricted bullet basis")
                 if mcap or tag in ("IITMBUL3", "IITMBUL4"):
                     layout = "iitm-c6v-pairs" if supports_c6v_pairs(binary) else "iitm-c6v"
+                elif allow_d6h and supports_d6h_pairs(binary):
+                    layout = "iitm-d6h-pairs"
+        direct = layout == "iitm-d6h-pairs"
         absorbing = False
         if diagnostics is not None:
             if info:
@@ -152,9 +163,11 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
                     if available and required > available:
                         raise MemoryError(f"Restricted SO3 needs {required/2**30:.1f} GiB, available {available/2**30:.1f} GiB")
                 else:
-                    check_native_order(L, binary, both=layout.startswith("iitm-c6v"))
+                    check_native_order(L, binary, both=layout.startswith("iitm-c6v"), allow_d6h=allow_d6h)
                 checked_order = L
-            if mirrored and native:
+            if direct or (mirrored and native):
+                # The native D6h reader computes optical checks as it reads
+                # each tile. Only header/length validation is needed here.
                 continue
             if packed is None and not native:
                 q = 2 * L * (L + 2)
@@ -199,7 +212,8 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
             del packed
         np.deg2rad(angles).tofile(tmp / "theta.bin")
         env = dict(os.environ, OMP_NUM_THREADS=str(threads), OPENBLAS_NUM_THREADS="1", GOTO_NUM_THREADS="1")
-        subprocess.run(
+        report = tmp / "optics.txt"
+        process = subprocess.run(
             [
                 binary,
                 str(L),
@@ -210,10 +224,25 @@ def average(folder, wavelength, binary, threads, angles, diagnostics=None):
                 str(cyclic),
                 layout,
                 *([str(mcap)] if mcap else []),
+                *([report] if direct else []),
             ],
             env=env,
-            check=True,
         )
+        if direct and process.returncode == 3:
+            # Sectors solved without mirror splitting need not agree bit for
+            # bit. Never project an unverified matrix onto the D6h subspace.
+            from refinement import available_ram, so3_ram
+            required = so3_ram(L, native=True, single_incident=True)
+            available = available_ram()
+            if available and required > available:
+                raise MemoryError("Mirror mismatch and insufficient RAM for two-sided SO(3)")
+            return average(folder, wavelength, binary, threads, angles, diagnostics, allow_d6h=False)
+        process.check_returncode()
+        if direct:
+            power, extinction_sum, energy_defect, passivity_defect = np.loadtxt(report)
+            max_column_defect = passivity_defect if absorbing else energy_defect
+            if not np.all(np.isfinite([power, extinction_sum, energy_defect, passivity_defect])):
+                raise ArithmeticError("Invalid native optical checks")
         mean = np.fromfile(tmp / "mueller.bin").reshape(
             (4, 4, len(angles)), order="F"
         ).transpose(2, 0, 1) * (0.5 * (wavelength / (2 * np.pi)) ** 2)
