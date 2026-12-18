@@ -47,7 +47,7 @@ def unsplit_options(plan, cuda_chart):
 
 
 def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cuda_chart=False, packet=32,
-          cpu_finish=(), packet_check=None, *, chart_save=128, chart_finish="fp32"):
+          cpu_finish=(), packet_check=None, *, chart_save=128, chart_finish="fp32", layers_only=False):
     unsplit_env = unsplit_options(plan, cuda_chart and not cpu_only)
     stages = plan["stages"]
     nr, nt = plan["nr"], plan["nt"]
@@ -315,6 +315,10 @@ def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cu
                 future.result()
         finally:
             cancelled.set()
+
+    if layers_only:
+        # A multi-grid study must add complex amplitudes before its only SO(3) mean.
+        return folders[-1]
 
     paired = (supports_c6v_pairs if both else supports_d6h_pairs)(ROOT / "build/compact_so3")
     ram = available_ram()

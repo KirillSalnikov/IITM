@@ -27,7 +27,9 @@ double lossless_defect(const Matrix &t) {
 }
 // Host side of the device chart: row ordering, row scales, and the
 // conversions between the chart and the T-matrix of one basis.
+#include "chart_id.hpp"
 struct DeviceChart {
+    BandPlan plan;
     int part = 0, q = 0, marched = 0;
     bool active = false;
     std::vector<int> order;    // device row -> mode of the basis, electric modes first
@@ -100,6 +102,13 @@ struct DeviceChart {
         q = 0;
         for (const auto &v : b.ms)
             q += v.pol;
+        const char *id = std::getenv("IITM_CHART_ID");
+        if (id && std::strtod(id, nullptr) > 0.) {
+            auto by_m = [&](int i, int j) { return b.ms[i].m < b.ms[j].m; };
+            std::stable_sort(order.begin(), order.begin() + q, by_m);
+            std::stable_sort(order.begin() + q, order.end(), by_m);
+            plan.band = -1;
+        }
     }
     // Pairs of equal azimuthal index, for the complete-circle part of the material.
     std::vector<int> same_m_pairs(const Basis &b) const {
@@ -177,29 +186,56 @@ struct DeviceChart {
     // interval adapts to the measured conditioning: thick layers or strongly
     // evanescent modes can make the FP32 Gram matrix indefinite within a few layers.
     int since = 0, interval = 0;
-    void layer(const Basis &b, const Geometry &g, const std::vector<double> &f, const Angular &angular, double r, double dr,
-               bool new_weights, int ortho_every, bool adaptive, bool check_no_pivot) {
+    void layer(const Basis &b, const Geometry &g, const std::vector<double> &f, const Angular &angular, double r,
+               double dr, bool new_weights, int ortho_every, bool adaptive, bool check_no_pivot, bool growth,
+               const std::vector<double> &weights) {
         waves = modal_waves(b.ms, r);
         radius = r;
         const int half = angular.half;
         const auto support = harmonic_support(f, half);
-        const int limit = adaptive ? chart_interval_limit(ortho_every, b.ms.back().l, r, dr, g.index)
-                                   : ortho_every;
+        const int limit = growth     ? chart_growth_limit(ortho_every, b.ms.back().l, r, dr, g.index)
+                          : adaptive ? chart_interval_limit(ortho_every, b.ms.back().l, r, dr, g.index)
+                                     : ortho_every;
         if (!interval)
             interval = adaptive ? std::min(4, limit) : limit;
         const bool orthonormalize = marched == 0 || since >= std::min(interval, limit);
-        ChartLayer layer{b.eigen, half, support.first, support.second,
-                         dr * r * r * (g.index * g.index - 1.) * 6. / M_PI, 1. / (g.index * g.index),
-                         new_weights, orthonormalize, check_no_pivot};
+        ChartLayer layer{b.eigen,
+                         half,
+                         support.first,
+                         support.second,
+                         dr * r * r * (g.index * g.index - 1.) * 6. / M_PI,
+                         1. / (g.index * g.index),
+                         new_weights,
+                         orthonormalize,
+                         g.spectral_bound,
+                         r > g.side ? g.concentration : 0.,
+                         plan.get(b, order, g, r),
+                         check_no_pivot};
 #ifdef IITM_CPU_CHART
         const double ratio = chart_backend::layer(part, modes(b, true, &g, dr), layer, f,
                                                   b, order, angular, g, r, dr);
 #else
-        const double ratio = cuda_chart_layer(part, modes(b, true, &g, dr), layer, f);
+        const bool inner = layer.interpolation && layer.interpolation->band >= 10;
+        // The inner band may be enabled for only one mirror parity.
+        if (g.inner_id && r <= g.side)
+            layer.new_weights = true;
+        std::vector<double> air;
+        if (inner) {
+            air.resize(f.size());
+            for (size_t i = 0; i < f.size(); ++i)
+                air[i] = -f[i];
+            for (int i = 0; i < half; ++i)
+                air[i] += weights[i] * (M_PI / 3.);
+        }
+        const double ratio = cuda_chart_layer(part, modes(b, true, &g, dr), layer, inner ? air : f);
 #endif
         if (orthonormalize) {
             // The Cholesky pivot spread is a conditioning indicator, not a condition number.
-            if (adaptive) {
+            if (growth) {
+                interval = next_growth_interval(since, limit, ratio);
+                if (!interval)
+                    throw std::runtime_error("unstable chart Gram pivots");
+            } else if (adaptive) {
                 if (b.polarizations == 2 && (!std::isfinite(ratio) || ratio < 1. || ratio > 32.))
                     throw std::runtime_error("unstable bullet chart Gram pivots");
                 // After a packet restart the previous interval is unknown.

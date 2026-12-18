@@ -18,6 +18,8 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 #include "hex_profile.hpp"
 #include "radial_dispersion.hpp"
+#include "radial_spectrum.hpp"
+#include "radial_flow.hpp"
 struct Geometry {
     double side, apothem, halfheight, index;
     double kappa = 0.;
@@ -25,12 +27,18 @@ struct Geometry {
     int polar_nodes = 0;
     HexProfile profile;
     bool dispersion = false;
+    double spectral_bound = -1.;
+    double concentration = 0., interpolation = 0.;
+    bool inner_id = false;
+    std::vector<std::array<double, 2>> fitted_weight;
 
     double mode_norm(const Mode &v, double r, double h) const {
         const double ll = double(v.l) * (v.l + 1);
         const double norm = std::sqrt((2. * v.l + 1) / (2. * ll));
         if (!dispersion)
             return norm;
+        if (!fitted_weight.empty())
+            return norm * std::sqrt(fitted_weight[v.l][int(v.pol)]);
         return norm * std::sqrt(radial_phase_weight(v.pol, index * index, ll / (r * r), h));
     }
     double radius(double z) const {
@@ -159,7 +167,7 @@ struct FrozenPolar {
     }
 };
 
-Grid polar_grid(const Geometry &g, double r, int nt, const FrozenPolar &frozen) {
+Grid polar_grid(const Geometry &g, double r, int nt, const FrozenPolar &frozen, int gram_order=0, double *gram=nullptr) {
     auto cuts = polar_cuts(g, r);
     const int nodes = g.profile.asymmetric ? nt : nt/2;
     // A long C6v bullet occupies narrow polar caps on its outer shells.
@@ -182,6 +190,11 @@ Grid polar_grid(const Geometry &g, double r, int nt, const FrozenPolar &frozen) 
         kept = 1;
     half.x.resize(kept);
     half.w.resize(kept);
+    if (gram) {
+        const double lo = -std::min(1., g.halfheight / r);
+        const double hi = -std::sqrt(std::max(0., 1. - (g.side / r) * (g.side / r)));
+        *gram = polar_gram_bound(half.x, half.w, gram_order, lo, hi);
+    }
     // The existing Fourier integrator doubles the first half. For a
     // bullet that half already covers [-1,1], so undo the factor of two.
     if (g.profile.asymmetric)
@@ -605,6 +618,20 @@ int main(int argc, char **argv) try {
         throw std::invalid_argument("midpoint radial panels require a lossless radial column");
     if (fitted && !midpoint && std::string(argv[12]) != "fitted")
         throw std::runtime_error("unknown quadrature");
+    const char *fit_option = std::getenv("IITM_PHASE_FIT");
+    const bool phase_fit = fit_option && std::string(fit_option) == "1";
+    if (fit_option && !phase_fit && std::string(fit_option) != "0")
+        throw std::invalid_argument("IITM_PHASE_FIT expects 0 or 1");
+    double contact = 0.;
+    if (const char *setting = std::getenv("IITM_CONTACT_MIX")) {
+        char *end = nullptr;
+        contact = std::strtod(setting, &end);
+        if (end == setting || *end || !(contact >= 0. && contact <= 1.))
+            throw std::invalid_argument("IITM_CONTACT_MIX expects a number in [0,1]");
+    }
+    const bool flow = phase_fit || contact > 0.;
+    if (flow && !dispersion)
+        throw std::invalid_argument("phase fit and contact mesh require dispersion");
     const char *selected_shape = std::getenv("IITM_HEX_SHAPE");
     const std::string shape = selected_shape ? selected_shape : "prism";
     const bool bullet = shape == "bullet";
@@ -699,7 +726,12 @@ int main(int argc, char **argv) try {
         if (nested)
             while (base % 2 == 0 && base / 2 >= 24)
                 base /= 2;
-        radii = panels(base, cuts, false, midpoint, {}, nr / base);
+        radii = contact > 0. ? contact_grid<Grid>(cuts, nr, g.apothem, g.halfheight, contact)
+                             : panels(base, cuts, false, midpoint, {}, nr / base);
+        if (phase_fit) {
+            matched_phase_weight(false, g.index*g.index, 0., *std::max_element(radii.w.begin(), radii.w.end()));
+            g.fitted_weight.resize(L+1);
+        }
         if (frozen)
             allocation.prepare(g, cuts);
     } else {
@@ -715,6 +747,88 @@ int main(int argc, char **argv) try {
     int done = 0;
     fs::path file = dir / (id + ".bin"), temp = dir / (id + ".tmp");
     // Validate the portable checkpoint first, but delay the large allocation.
+    // Keep an experimental radial policy out of ordinary restarts. The
+    // portable .bin itself must retain its format for the SO(3) reader.
+    const double series = radial_series_tolerance();
+    const char *method = std::getenv("IITM_RADIAL_METHOD");
+    const bool anchored = method && std::string(method) == "anchored";
+    const bool chebyshev = method && std::string(method) == "chebyshev";
+    const bool spectral = anchored || chebyshev || (method && std::string(method) == "spectral");
+    const char *growth_option = std::getenv("IITM_CHART_GROWTH");
+    const bool growth = growth_option && std::string(growth_option) == "1";
+    if (growth_option && !growth && std::string(growth_option) != "0")
+        throw std::invalid_argument("IITM_CHART_GROWTH expects 0 or 1");
+    if (growth && (backend != "cuda" || !device_angles || shape != "prism" || ri.imag()))
+        throw std::invalid_argument("chart growth requires a real CUDA prism chart");
+    if (method && !spectral && std::string(method) != "neumann")
+        throw std::invalid_argument("IITM_RADIAL_METHOD expects neumann, spectral, chebyshev or anchored");
+    if (spectral && (!series || !fitted || shape != "prism" || !(g.index > 1.)))
+        throw std::invalid_argument(
+            "spectral methods require a positive radial tolerance and fitted lossless prism with index > 1");
+    if (const char *v = std::getenv("IITM_CHART_CONCENTRATION")) {
+        char *end = nullptr;
+        g.concentration = std::strtod(v, &end);
+        if (end == v || *end || !(g.concentration >= 0. && g.concentration <= .01))
+            throw std::invalid_argument("IITM_CHART_CONCENTRATION expects a local cutoff in [0,0.01]");
+        if (g.concentration && (backend != "cuda" || !device_angles || shape != "prism" || !fitted ||
+                                ri.imag() || !(g.index > 1.) || projection))
+            throw std::invalid_argument("mode concentration requires a fitted lossless CUDA prism chart");
+        // Host charts can only be saved by the projected bullet writer.
+        if (g.concentration && std::getenv("IITM_CHART_HOST_FROM"))
+            throw std::invalid_argument("mode concentration does not support IITM_CHART_HOST_FROM, use IITM_CHART_TILE alone");
+    }
+    if (const char *v = std::getenv("IITM_CHART_ID")) {
+        char *end = nullptr;
+        g.interpolation = std::strtod(v, &end);
+        if (end == v || *end || !(g.interpolation >= 0. && g.interpolation <= .001))
+            throw std::invalid_argument("IITM_CHART_ID expects an interpolation tolerance in [0,0.001]");
+        if (g.interpolation && (!g.concentration || !spectral || std::getenv("IITM_CHART_FROM")))
+            throw std::invalid_argument(
+                "IITM_CHART_ID requires chart concentration, spectral radial polynomials and no cross-order promotion");
+    }
+    if (const char *v = std::getenv("IITM_CHART_ID_INNER")) {
+        g.inner_id = std::string(v) == "1";
+        if ((!g.inner_id && std::string(v) != "0") ||
+            (g.inner_id &&
+             (!g.interpolation || !method || std::string(method) != "spectral" || std::getenv("IITM_CHART_TILE"))))
+            throw std::invalid_argument(
+                "IITM_CHART_ID_INNER expects 0 or 1, spectral interpolation and resident columns");
+    }
+    const auto policy = dir / (id + ".radial-series");
+    if (series || flow || g.concentration || fs::exists(policy)) {
+        const auto *flag = std::getenv("IITM_CUDA_CHART");
+        const bool real_device =
+            device_angles && flag && std::string(flag) == "1" && !std::getenv("IITM_CUDA_CHART_OFF");
+        if ((series || g.concentration) && (cpu_chart || !std::getenv("IITM_FAST_LAYERS") ||
+                       std::getenv("IITM_FULL_Q") || std::getenv("IITM_COMPLEX_ACTION") ||
+                       (backend == "cuda" && !real_device) || ri.imag() || face_normal))
+            throw std::invalid_argument("radial series requires real CPU standing waves or a real CUDA chart");
+        std::ostringstream option;
+        option << (anchored ? "Anchored1 " : chebyshev ? "Chebyshev1 " :
+                   spectral ? "Spectral1 " : "Neumann1 ") << std::setprecision(17) << series;
+        if (flow)
+            option << " Flow1 " << phase_fit << ' ' << contact;
+        if (g.concentration)
+            option << " Concentration1 " << g.concentration;
+        if (g.interpolation)
+            option << " BandID1 " << g.interpolation;
+        if (g.inner_id)
+            option << " InnerID1";
+        if (fs::exists(policy)) {
+            std::ifstream saved(policy);
+            std::string line;
+            if (!std::getline(saved, line) || line != option.str())
+                throw std::runtime_error("incompatible radial series checkpoint");
+        } else {
+            if (fs::exists(file) || fs::exists(dir / (id + ".standing")) ||
+                fs::exists(dir / (id + ".state")) || fs::exists(dir / (id + ".chart-step")))
+                throw std::runtime_error("radial series requires a compatible checkpoint or a fresh folder");
+            std::ofstream out(policy);
+            out << option.str() << '\n';
+            out.close();
+            if (!out) throw std::runtime_error("cannot record radial series policy");
+        }
+    }
     // A compatible native CPU/GPU snapshot already contains the evolving basis.
     std::ifstream input;
     if (projection && fs::exists(file))
@@ -766,7 +880,9 @@ int main(int argc, char **argv) try {
                       !std::getenv("IITM_FULL_Q") && !std::getenv("IITM_COMPLEX_ACTION"));
     if (bullet && backend=="cuda" && !chart_mode)
         throw std::invalid_argument("CUDA bullet requires fast chart layers");
-    const bool require_chart = bullet || (std::getenv("IITM_CHART_REQUIRED") && chart_mode);
+    if (growth && !chart_mode)
+        throw std::invalid_argument("chart growth requires IITM_CUDA_CHART=1");
+    const bool require_chart = g.concentration || growth || bullet || ((series || std::getenv("IITM_CHART_REQUIRED")) && chart_mode);
     const bool unsplit = chart_mode && shape == "prism" && (sector == 1 || sector == 2);
     // A projected packet retains both real bases. Its restart always
     // reconditions them before advancing, independently of the old cadence.
@@ -777,11 +893,13 @@ int main(int argc, char **argv) try {
     if (adaptive_cap < 0 || adaptive_cap > 16)
         throw std::invalid_argument(projected_bullet ? "IITM_BULLET_ORTHO must be between 0 and 16" :
                                                         "IITM_UNSPLIT_ORTHO must be between 0 and 16");
-    const bool adaptive = adaptive_cap != 0;
+    const bool adaptive = !growth && adaptive_cap != 0;
     const char *nopiv = unsplit ? std::getenv("IITM_RADIAL_NOPIVOT") : nullptr;
     const bool check_no_pivot = nopiv && std::string(nopiv) == "1";
     const char *fixed = std::getenv("IITM_CHART_ORTHO");
-    int chart_ortho = fixed ? std::stoi(fixed) : 4;
+    int chart_ortho = fixed ? std::stoi(fixed) : (growth ? 16 : 4);
+    if (growth)
+        chart_ortho = std::min(chart_ortho, 16);
     if (adaptive)
         chart_ortho = fixed ? std::min(chart_ortho, adaptive_cap) : adaptive_cap;
     if (chart_ortho < 1)
@@ -801,8 +919,8 @@ int main(int argc, char **argv) try {
     // A chart file continues the march when it belongs to this exact T checkpoint.
     auto chart_key = [&](int part) {
         const auto stamp = fs::exists(file) ? fs::last_write_time(file).time_since_epoch().count() : 0;
-        return "IITMCH1 " + std::to_string(part) + " " + key.str() + " " + std::to_string(portable_layer) + " " +
-               std::to_string(stamp);
+        return (g.interpolation ? "IITMCHID1 " : "IITMCH1 ") + std::to_string(part) + " " + key.str() + " " +
+               std::to_string(portable_layer) + " " + std::to_string(stamp);
     };
     auto chart_file = [&](int part) { return dir / (id + ".chart" + std::to_string(part)); };
     // Both mirror parts are committed by a single rename. A crash during a
@@ -813,6 +931,8 @@ int main(int argc, char **argv) try {
         std::string signature = "IITMSTEP1 " + chart_key(0) + " " + std::to_string(split) + " " + std::to_string(chart_ortho);
         if (adaptive)
             signature += " adaptive1";
+        if (growth)
+            signature += " growth1";
         if (check_no_pivot)
             signature += " dominance1";
         return signature;
@@ -960,8 +1080,29 @@ int main(int argc, char **argv) try {
 #endif
     for (int rad = done; rad < std::min(nr, stop); rad++) {
         auto tic = Clock::now();
+        double gram = 1.;
         if (fitted)
-            theta = polar_grid(g, radii.x[rad], nt, allocation);
+            theta = polar_grid(g, radii.x[rad], nt, allocation, L, spectral ? &gram : nullptr);
+        if (phase_fit) {
+            const double r = radii.x[rad], h = radii.w[rad], eps = g.index*g.index;
+            for (int l = 1; l <= L; ++l) {
+                const double z = double(l)*(l+1)/(r*r);
+                for (int p = 0; p < 2; ++p)
+                    g.fitted_weight[l][p] = matched_phase_weight(bool(p), eps, z, h);
+            }
+        }
+        if (spectral) {
+            const double r = radii.x[rad], h = radii.w[rad], eps = g.index * g.index;
+            double weight = 1.;
+            if (phase_fit) {
+                for (int l = 1; l <= L; ++l)
+                    weight = std::max({weight, g.fitted_weight[l][0], g.fitted_weight[l][1]});
+            } else if (g.dispersion) {
+                for (int l = 1; l <= L; ++l)
+                    weight = std::max(weight, radial_phase_weight(true, eps, (double(l) * (l + 1)) / (r * r), h));
+            }
+            g.spectral_bound = radial_spectral_bound(L, r, h, eps, gram, weight);
+        }
 #ifdef WITH_CUDA
         if (device_angles) {
             tab.half = int(theta.x.size()) / 2;
@@ -1016,15 +1157,16 @@ int main(int argc, char **argv) try {
                     try {
                         if (!chart.active)
                             chart.start(part, b, radii.x[rad], done > 0);
-                        chart.layer(b, g, f, tab, radii.x[rad], radii.w[rad], !weights_sent,
-                                    chart_ortho, adaptive, check_no_pivot);
+                        chart.layer(b, g, f, tab, radii.x[rad], radii.w[rad], !weights_sent, chart_ortho, adaptive,
+                                    check_no_pivot, growth, theta.w);
                     } catch (const std::runtime_error &e) {
                         if (std::string(e.what()).find("chart Gram") == std::string::npos)
                             throw;
-                        if (adaptive) {
+                        if (adaptive || growth) {
                             // Restart from the last portable checkpoint. Never reuse
                             // the failed adaptive snapshot with a different cadence.
                             std::clog << e.what() << "; retrying with conservative chart cadence\n";
+                            unsetenv("IITM_CHART_GROWTH");
                             setenv(projected_bullet ? "IITM_BULLET_ORTHO" : "IITM_UNSPLIT_ORTHO", "0", 1);
                             const std::string retry = std::to_string(std::min(4, chart_ortho));
                             setenv("IITM_CHART_ORTHO", retry.c_str(), 1);

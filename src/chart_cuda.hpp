@@ -19,6 +19,15 @@ struct ChartMode {
     double momentum;   // sqrt(l(l+1))
     float weight;      // 1/scale^2 of the row: T conversion and the unitary Gram metric
 };
+struct ChartGroup {
+    int row, count, start, rank, offset, electric;
+};
+struct ChartInterpolation {
+    int band = -1, q = 0;
+    std::vector<ChartGroup> blocks;
+    std::vector<int> rows;
+    std::vector<float> h;
+};
 struct ChartLayer {
     int eigen;                   // 0, or the vertical-mirror eigenvalue of the basis
     int nodes;                   // polar nodes on the half sphere
@@ -26,6 +35,9 @@ struct ChartLayer {
     double material, inv_eps;    // dr r^2 (eps-1) 6/pi and 1/eps
     bool new_weights;            // upload the Fourier weights of this layer
     bool orthonormalize;         // re-orthonormalize before the layer
+    double spectral_bound;       // negative unless using spectral radial polynomials
+    double concentration;        // optional dimensionless vector mode energy cutoff
+    const ChartInterpolation *interpolation;
     bool check_no_pivot;         // skip pivot search only for a verified dominant radial system
 };
 // part selects one of two charts (the two mirror eigenbases of sectors 0 and 3).

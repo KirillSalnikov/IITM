@@ -2,6 +2,7 @@
 // Included after material_rows(), since material assembly is shared with the
 // outgoing-wave solver. All transposes below are ordinary transposes.
 #include <limits>
+#include "radial_series.hpp"
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -46,6 +47,54 @@ inline void real_product(const RealArray &a, const RealArray &b, RealArray &c, d
     const double one = 1.;
     dgemm_("N", "N", &a.rows, &b.cols, &a.cols, &one, a.data.data(), &a.rows, b.data.data(), &b.rows, &beta,
            c.data.data(), &c.rows);
+}
+// A and the residual are in the original electric-mode basis. Reuse
+// the coupling workspace after the product A = Vr C Vt_ee C.
+inline bool standing_series_response(const RealArray &a, RealArray &vr, RealArray &work) {
+    const int q = a.rows;
+    double bound = 0.;
+#pragma omp parallel for reduction(max : bound) schedule(static) if (q >= 512)
+    for (int j = 0; j < q; ++j) {
+        double sum = 0.;
+        for (int i = 0; i < q; ++i)
+            sum += std::abs(a(i, j));
+        bound = std::max(bound, std::isfinite(sum) ? sum : 1.);
+    }
+    const int count = radial_choice(q, bound * (1. + 1.e-10));
+    if (!count)
+        return false;
+    if (count > 1) {
+        real_product(a, vr, work);
+        for (size_t i = 0; i < work.data.size(); ++i)
+            work.data[i] = vr.data[i] - work.data[i];
+        if (count == 2)
+            vr.data.swap(work.data);
+        else {
+            const double one = 1., minus = -1.;
+            dgemm_("N", "N", &q, &q, &q, &minus, a.data.data(), &q, work.data.data(), &q, &one, vr.data.data(), &q);
+        }
+    }
+    return true;
+}
+inline bool standing_polynomial_response(const RealArray &a, RealArray &vr, RealArray &work,
+                                         const RadialPolynomial &p) {
+    if (!p.count)
+        return false;
+    if (p.count == 1) {
+        for (auto &v : vr.data)
+            v *= p.c0;
+        return true;
+    }
+    const double scale = p.count == 2 ? p.c0 : p.c1;
+    const double slope = p.count == 2 ? p.c1 : p.c2;
+    real_product(a, vr, work);
+    for (size_t i = 0; i < work.data.size(); ++i)
+        work.data[i] = scale * vr.data[i] + slope * work.data[i];
+    if (p.count == 2)
+        vr.data.swap(work.data);
+    else
+        real_product(a, work, vr, p.c0);
+    return true;
 }
 // Restricted tangential and radial angular Gramians are positive semidefinite
 // for a positive dielectric contrast. Use their pivoted Cholesky factors on
@@ -585,7 +634,7 @@ struct StandingBlock {
                                  inner.prepare(vt, vr, electric, c, full, full / (g.index * g.index));
         // For many incident columns, solve once for the radial response
         // (I + Vr C Vt_ee C)^-1 Vr, then apply it to each RHS with GEMM.
-        const bool factor_response = q >= 96 && regular.cols >= q + q/2;
+        bool factor_response = q >= 96 && regular.cols >= q + q/2;
         RealArray den, coupling;
         std::vector<int> piv(q);
         if (compressed || near_sphere) {
@@ -593,28 +642,39 @@ struct StandingBlock {
             vr = RealArray();
         } else if (q) {
             reduced = ReducedShell();
-            den = RealArray(q, q);
+            const bool spectral = g.spectral_bound >= 0.;
+            const auto poly = spectral ? radial_polynomial(q, g.spectral_bound) : RadialPolynomial{};
+            const int size = poly.count == 1 ? 0 : q;
+            den = RealArray(size, size);
             coupling = RealArray(n, q);
-            RealArray cnn(q, q);
+            RealArray cnn(size, size);
 #pragma omp parallel for schedule(static)
             for (int j = 0; j < q; j++) {
                 for (int i = 0; i < n; i++)
                     coupling(i, j) = vt(i, electric[j]) * c[j];
-                for (int i = 0; i < q; i++)
+                for (int i = 0; i < size; i++)
                     cnn(i, j) = c[i] * coupling(electric[i], j);
             }
-            real_product(vr, cnn, den);
-            for (int i = 0; i < q; i++)
-                den(i, i) += 1;
-            int info = 0;
-            dgetrf_(&q, &q, den.data.data(), &q, piv.data(), &info);
-            if (info)
-                throw std::runtime_error("standing radial factorization failed");
-            if (factor_response) {
-                dgetrs_("N", &q, &q, den.data.data(), &q, piv.data(), vr.data.data(), &q, &info);
-                if (info)
-                    throw std::runtime_error("standing radial response solve failed");
+            if (size)
+                real_product(vr, cnn, den);
+            const bool approximate = spectral ? standing_polynomial_response(den, vr, cnn, poly)
+                                              : radial_series_tolerance() && standing_series_response(den, vr, cnn);
+            if (approximate) {
+                factor_response = true;
                 den = RealArray();
+            } else {
+                for (int i = 0; i < q; i++)
+                    den(i, i) += 1;
+                int info = 0;
+                dgetrf_(&q, &q, den.data.data(), &q, piv.data(), &info);
+                if (info)
+                    throw std::runtime_error("standing radial factorization failed");
+                if (factor_response) {
+                    dgetrs_("N", &q, &q, den.data.data(), &q, piv.data(), vr.data.data(), &q, &info);
+                    if (info)
+                        throw std::runtime_error("standing radial response solve failed");
+                    den = RealArray();
+                }
             }
         }
         // Reuse balanced radial wave factors for every incident column.

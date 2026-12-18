@@ -174,7 +174,7 @@ def run(ka, index, aspect, nr, nt, stages, output, threads, wavelength, contract
         return solve_stages(plan, output, threads, workers, resume)
 
 
-def solve_stages(plan, output, threads, workers, resume, *, layers_only=False):
+def solve_stages(plan, output, threads, workers, resume, *, layers_only=False, sector_pool=None):
     ka, index, aspect = plan["ka"], plan["index"], plan["aspect"]
     nr, nt, stages = plan["nr"], plan["nt"], plan["stages"]
     wavelength, contraction_order = plan["wavelength"], plan["contraction_order"]
@@ -230,6 +230,12 @@ def solve_stages(plan, output, threads, workers, resume, *, layers_only=False):
     # Sectors 1 and 2 have no vertical-mirror split and take the longest.
     pairs = [(sector, parity) for sector in (1, 2, 0, 3) for parity in (0, 1)]
     t = time.monotonic()
+    if sector_pool is not None:
+        # Multi-index sums share a single CPU budget across independent grids.
+        # Idle mirror-sector workers take the next low-order correction.
+        if device != "cpu" or not layers_only or plan.get("richardson"):
+            raise ValueError("A shared sector pool needs independent CPU layer jobs")
+        return [sector_pool.submit(solve_sector, pair) for pair in pairs]
     coarse = None
     coarse_stats = None
     if plan.get("richardson"):

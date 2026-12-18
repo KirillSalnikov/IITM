@@ -15,4 +15,12 @@ int main() {
     assert(next_chart_interval(12, 12, 9.) == 6);
     assert(next_chart_interval(1, 12, 9.) == 1);
     assert(next_chart_interval(12, 12, std::numeric_limits<double>::quiet_NaN()) == 1);
+    assert(chart_growth_limit(16, 300, 143.13, .1203, 1.3116) == 15);
+    assert(next_growth_interval(0, 16, 1.) == 4);
+    assert(next_growth_interval(4, 16, 1.) == 8);
+    assert(next_growth_interval(8, 16, 20.) == 8);
+    assert(next_growth_interval(8, 16, 30.) == 7);
+    assert(next_growth_interval(8, 6, 2.) == 6);
+    assert(!next_growth_interval(8, 16, 49.));
+    assert(!next_growth_interval(4, 16, std::numeric_limits<double>::quiet_NaN()));
 }

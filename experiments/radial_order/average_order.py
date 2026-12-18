@@ -29,7 +29,7 @@ def coarse_block(path, fine_header, size):
     return np.memmap(path, np.complex128, "r", offset=offset, shape=(size, size), order="F")
 
 
-def average_order(source, output, order, wavelength, threads, angles=None, *, resume_output=False, coarse=None):
+def average_order(source, output, order, wavelength, threads, angles=None, *, resume_output=False, coarse=None, record_optics=False):
     source = source.resolve()
     if order < 1:
         raise ValueError("Positive contraction order required")
@@ -97,18 +97,22 @@ def average_order(source, output, order, wavelength, threads, angles=None, *, re
                             kept = tile[:keep, :keep-j]
                             retained += multiplicity * (np.sum(kept.real**2) + np.sum(kept.imag**2))
                             np.ascontiguousarray(kept.T).tofile(stream)
-        diagnostics = {} if cap else None
-        average(scratch, wavelength, ROOT / "build/compact_so3", threads, angles, diagnostics)
+        diagnostics = {} if cap or record_optics else None
+        csca = average(scratch, wavelength, ROOT / "build/compact_so3", threads, angles, diagnostics)
         for filename in ("mueller.csv", "mueller.npz"):
             (scratch / filename).replace(output / filename)
     report = dict(contraction_order=order, source=str(source.resolve()),
                   omitted_power_fraction=(max(0., 1-retained/total) if total else 0.),
                   contraction_seconds=time.monotonic()-start)
-    if cap:
+    if cap or record_optics:
         # For lossless projected fields this difference measures closure,
         # including the truncated modes, not physical absorption.
         diagnostics["extinction_minus_scattering_um2"] = diagnostics.pop("absorption_um2")
-        report.update(bullet_mmax=cap, **diagnostics)
+        report.update(diagnostics)
+        if cap:
+            report["bullet_mmax"] = cap
+        if record_optics:
+            report["Csca"] = csca
     if coarse is not None:
         report.update(radial_extrapolation="(4*T(2N)-T(N))/3", coarse_source=str(coarse.resolve()))
     (output / "contraction.json").write_text(json.dumps(report, indent=2))
