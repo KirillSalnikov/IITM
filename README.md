@@ -80,4 +80,6 @@ make -j2 CUDA=0
 
 Для прозрачного столбика `./iitm staged-column` позволяет менять порядок по радиусу. Флаг `--richardson` строит две согласованные радиальные сетки и аналитически усредняет экстраполированную T-матрицу один раз. Для допуска 1% обычно стоит сначала проверить одну сетку. [Параметры, пример и проверка точности](experiments/radial_order/README.md#radial-pair)
 
+[Интерполяция сферических волн на GPU и измерения на столбике при ka=80, 100 и 200](experiments/radial_series/interpolation.md)
+
 [Границы по форме, материалу и размеру (PDF, гл. 6)](docs/manual/manual.pdf#page=8) · [Руководство с математикой и графиками (PDF)](docs/manual/manual.pdf) · [Исходник LaTeX](docs/manual/manual.tex) · [Ручная настройка, GPU и чекпоинты](docs/solver-options.md) · [Сравнение с MBS-fast на ka=80](examples/sciice-ka80/comparison.pdf)
