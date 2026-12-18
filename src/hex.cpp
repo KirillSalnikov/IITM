@@ -795,6 +795,19 @@ int main(int argc, char **argv) try {
                 "IITM_CHART_ID_INNER expects 0 or 1, spectral interpolation and resident columns");
     }
     const auto policy = dir / (id + ".radial-series");
+    // A replay compares short layer intervals from a portable T block.
+    // Always read the seed separately. Never adopt another run's chart,
+    // modify its files, or let a replay masquerade as an ordinary restart.
+    const char *replay = std::getenv("IITM_BENCH_SEED");
+    if (replay) {
+        if (!series || flow || projection || !*replay || !fs::is_regular_file(replay) ||
+            std::getenv("IITM_CHART_FROM"))
+            throw std::invalid_argument("IITM_BENCH_SEED requires a portable block and radial series");
+        for (const auto &item : fs::directory_iterator(dir))
+            if (item.path().filename() != id + ".lock")
+                throw std::invalid_argument("IITM_BENCH_SEED requires a fresh output directory");
+    }
+    const fs::path source_file = replay ? fs::path(replay) : file;
     if (series || flow || g.concentration || fs::exists(policy)) {
         const auto *flag = std::getenv("IITM_CUDA_CHART");
         const bool real_device =
@@ -814,6 +827,8 @@ int main(int argc, char **argv) try {
             option << " BandID1 " << g.interpolation;
         if (g.inner_id)
             option << " InnerID1";
+        if (replay)
+            option << " Replay1 " << fs::absolute(source_file).string();
         if (fs::exists(policy)) {
             std::ifstream saved(policy);
             std::string line;
@@ -833,14 +848,16 @@ int main(int argc, char **argv) try {
     std::ifstream input;
     if (projection && fs::exists(file))
         throw std::runtime_error("projected output already exists " + file.string());
-    if (fs::exists(file)) {
-        input.open(file, std::ios::binary);
+    if (fs::exists(source_file)) {
+        input.open(source_file, std::ios::binary);
         std::string header, line;
         if (!std::getline(input, header) || header != key.str() || !std::getline(input, line) ||
             !(std::istringstream(line) >> done) || done < 0 || done > nr || line != std::to_string(done) ||
-            fs::file_size(file) != size_t(input.tellg()) + size_t(n) * n * sizeof(Z))
-            throw std::runtime_error("incompatible or incomplete checkpoint " + file.string());
+            fs::file_size(source_file) != size_t(input.tellg()) + size_t(n) * n * sizeof(Z))
+            throw std::runtime_error("incompatible or incomplete checkpoint " + source_file.string());
     }
+    if (replay && (done == 0 || done >= stop))
+        throw std::invalid_argument("replay needs a nonempty interval after the saved layer");
     const bool split = (sector == 0 || sector == 3) && !std::getenv("IITM_FULL_SECTORS");
     auto first = basis(ms, split ? 1 : 0, bullet ? 2 : 1), second = split ? basis(ms, -1, bullet ? 2 : 1) : Basis{};
     Matrix T(n, 0), plus(split ? int(first.ms.size()) : 0, 0), minus(int(second.ms.size()), 0);
@@ -1004,7 +1021,7 @@ int main(int argc, char **argv) try {
             }
         }
     }
-    if (chart_mode && !restored && done > 0 && done < std::min(nr, stop)) {
+    if (chart_mode && !replay && !restored && done > 0 && done < std::min(nr, stop)) {
         restored = split ? charts[0].restore(chart_file(0), chart_key(0), first) &&
                                charts[1].restore(chart_file(1), chart_key(1), second)
                          : charts[0].restore(chart_file(0), chart_key(0), first);
@@ -1043,7 +1060,7 @@ int main(int argc, char **argv) try {
                 input.read(reinterpret_cast<char *>(T.a.data()), T.a.size() * sizeof(Z));
             }
             if (!input || input.peek() != EOF)
-                throw std::runtime_error("incompatible or incomplete checkpoint " + file.string());
+                throw std::runtime_error("incompatible or incomplete checkpoint " + source_file.string());
         } else {
             // The spherical core is diagonal in either reflection eigenbasis.
             std::vector<std::array<Z, 2>> core(L + 1);

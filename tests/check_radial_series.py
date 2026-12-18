@@ -15,6 +15,7 @@ from combine import combine, header, lossless
 from compare import ASPECT, BLOCKS
 from extrapolate import write_pair
 from matrix_error import compare_blocks
+from replay200 import difference, timings
 from report import metrics
 from so3_budget import degree_power, select_order
 
@@ -42,6 +43,7 @@ def solve(
     interpolation=0.0,
     inner=False,
     nt=96,
+    seed=None,
 ):
     env = dict(
         {k: v for k, v in os.environ.items() if not k.startswith("IITM_")},
@@ -55,6 +57,8 @@ def solve(
         OMP_NUM_THREADS="1",
         OPENBLAS_NUM_THREADS="1",
     )
+    if seed is not None:
+        env["IITM_BENCH_SEED"] = str(seed)
     if device == "cuda":
         env.update(
             IITM_CUDA_CHART="1",
@@ -88,7 +92,7 @@ def solve(
     ]
     r = subprocess.run(cmd, check=False, capture_output=True, env=env, text=True)
     assert bool(r.returncode) == fail, r.stderr
-    return r.stderr
+    return r.stderr + r.stdout
 
 
 def check_concentration():
@@ -126,8 +130,71 @@ def check_concentration():
     print("Vector concentration, nested masks and coupled response passed")
 
 
+def check_replay(root):
+    log = """s3p0 layer 751/1200 seconds 9
+chart part 0 layer 1 pivot_ratio 2 next interval 4
+chart part 1 layer 1 pivot_ratio 2 next interval 4
+s3p0 layer 752/1200 seconds 0.9
+s3p0 layer 753/1200 seconds 0.1
+s3p0 layer 754/1200 seconds 2"""
+    stats = timings(log, 750, 754, 14)
+    assert stats["middle_s"] == 1 and stats["middle_s_with_ortho"] == 0.9
+    assert stats["middle_steps_with_ortho"] == 1 and stats["orthogonalizations"] == 2
+    with np.testing.assert_raises_regex(RuntimeError, "layer number"):
+        timings(log.replace("752/", "753/"), 750, 754, 14)
+    with np.testing.assert_raises_regex(RuntimeError, "incomplete"):
+        timings(log, 750, 755, 14)
+
+    source = root / "source"
+    solve(source, stop=12)
+    seed = source / "s1p0.bin"
+    before = seed.read_bytes()
+    target = root / "replay"
+    opts = {"series": 0.001, "method": "spectral"}
+    log = solve(target, stop=16, seed=seed, **opts)
+    assert "layer 13/48" in log and "layer 12/48" not in log
+    assert "incompatible" in solve(target, fail=True, **opts)
+    assert "fresh output" in solve(target, seed=seed, fail=True, **opts)
+    assert "fresh output" in solve(source, seed=seed, fail=True, **opts)
+    assert "radial series" in solve(root / "no-series", seed=seed, fail=True)
+    stale = root / "stale"
+    stale.mkdir()
+    temp = stale / "s1p0.tmp"
+    temp.write_bytes(before)
+    assert "fresh output" in solve(stale, seed=temp, fail=True, **opts)
+    assert temp.read_bytes() == before
+    assert "incompatible" in solve(
+        root / "wrong-order", seed=seed, order=18, fail=True, **opts
+    )
+    assert "nonempty interval" in solve(
+        root / "empty", seed=seed, stop=12, fail=True, **opts
+    )
+    # Compare both the accumulated matrix and its change from layer 12.
+    reference = root / "exact"
+    solve(reference, stop=16)
+    ref = reference / seed.name
+    trial = target / seed.name
+    total, update = difference(ref, trial, seed)
+
+    def values(path):
+        with path.open("rb") as f:
+            f.readline()
+            f.readline()
+            return np.fromfile(f, np.complex128)
+
+    a, b, c = map(values, (ref, trial, seed))
+    delta = 100 * np.linalg.norm(a - b)
+    np.testing.assert_allclose(total, delta / np.linalg.norm(a))
+    np.testing.assert_allclose(update, delta / np.linalg.norm(a - c))
+    assert difference(ref, trial, None) == (total, None)
+    with np.testing.assert_raises_regex(ValueError, "Mismatched outputs"):
+        difference(ref, seed, None)
+    assert before == seed.read_bytes()
+
+
 def check(root):
     check_concentration()
+    check_replay(root)
     for x in (-1, "nan", 0.01, 1.0e-6):
         assert "IITM_CHART_ID" in solve(root / "bad-id", interpolation=x, fail=True)
     assert "IITM_CHART_ID_INNER" in solve(root / "bad-inner", inner=True, fail=True)
@@ -397,6 +464,11 @@ def check_device(root):
         )
         resume = root / f"restart-{sec}"
         solve(resume, stop=59, inner=True, **opts)
+        replay = root / f"replay-{sec}"
+        log = solve(replay, seed=resume / key, inner=True, **opts)
+        assert "layer 60/136" in log and "chart continues" not in log
+        diff = np.linalg.norm(x - header(replay / key)[1]) / np.linalg.norm(x)
+        assert diff < 1e-4, (sec, diff)
         assert "incompatible" in solve(
             resume, inner=True, fail=True, **{**opts, "interpolation": 1e-6}
         )
