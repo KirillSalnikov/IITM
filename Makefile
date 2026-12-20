@@ -36,10 +36,10 @@ $(BUILD)/iitm_hex_cpu: $(CORE) $(HEADERS) $(HEX_HEADERS) | $(BUILD)
 	$(CXX) $(COMMON) $(CORE) $(OPENBLAS) -o $@
 
 # Host continuation of projected bullet charts, no CUDA toolkit required.
-$(BUILD)/iitm_hex_cpu_chart: $(CORE) $(HEADERS) $(HEX_HEADERS) src/chart_cpu.hpp src/chart_host.hpp src/chart_id.hpp src/chart_policy.hpp src/chart_cuda.hpp | $(BUILD)
+$(BUILD)/iitm_hex_cpu_chart: $(CORE) $(HEADERS) $(HEX_HEADERS) src/chart_cpu.hpp src/chart_host.hpp src/chart_balance.hpp src/chart_id.hpp src/chart_policy.hpp src/chart_cuda.hpp | $(BUILD)
 	$(CXX) $(COMMON) -DIITM_CPU_CHART $(CORE) $(OPENBLAS) -o $@
 
-$(BUILD)/iitm_hex_cuda: $(CORE) $(HEADERS) $(HEX_HEADERS) src/fast_cuda.hpp src/chart_host.hpp src/chart_id.hpp src/chart_policy.hpp src/chart_cuda.hpp $(BUILD)/dense_cuda.o | $(BUILD)
+$(BUILD)/iitm_hex_cuda: $(CORE) $(HEADERS) $(HEX_HEADERS) src/fast_cuda.hpp src/chart_host.hpp src/chart_balance.hpp src/chart_id.hpp src/chart_policy.hpp src/chart_cuda.hpp $(BUILD)/dense_cuda.o | $(BUILD)
 	$(CXX) $(COMMON) -DWITH_CUDA $(CORE) $(BUILD)/dense_cuda.o $(OPENBLAS) -lcusolver -lcublas -lcudart -ldl -o $@
 
 $(BUILD)/iitm_mesh_cpu: src/mesh.cpp src/dense.cpp $(HEADERS) | $(BUILD)
@@ -67,7 +67,7 @@ $(BUILD)/check_radial_phase: tests/check_radial_phase.cpp src/radial_dispersion.
 $(BUILD)/check_radial_spectrum: tests/check_radial_spectrum.cpp src/radial_spectrum.hpp src/radial_series.hpp | $(BUILD)
 	$(CXX) $(COMMON) $< -o $@
 
-$(BUILD)/check_chart_policy: tests/check_chart_policy.cpp src/chart_policy.hpp | $(BUILD)
+$(BUILD)/check_chart_policy: tests/check_chart_policy.cpp src/chart_policy.hpp src/chart_balance.hpp | $(BUILD)
 	$(CXX) $(COMMON) $< -o $@
 
 check: $(BUILD)/check_radial_spectrum $(BUILD)/iitm_hex_cpu_chart $(BUILD)/check_chart_policy $(BUILD)/check_radial_phase $(BUILD)/check_scaled_waves $(BUILD)/check_high_order_so3 $(BUILD)/check_shifted_sphere $(BUILD)/iitm_mesh_cpu $(BUILD)/iitm_hex_cpu $(BUILD)/compact_so3
@@ -80,6 +80,8 @@ check: $(BUILD)/check_radial_spectrum $(BUILD)/iitm_hex_cpu_chart $(BUILD)/check
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_radial.py
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_radial_series.py
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_obj.py
+	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_hollow.py
+	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_cavity.py
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_joined.py
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_absorption.py
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_cpu_chart.py
@@ -92,6 +94,8 @@ check-cuda: $(BUILD)/check_scaled_waves $(BUILD)/check_shifted_sphere $(BUILD)/i
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_radial.py --cuda
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_radial_series.py --cuda
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_obj.py --cuda
+	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_hollow.py --cuda
+	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_cavity.py --cuda
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_joined.py --cuda
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_absorption.py --cuda
 	OPENBLAS_NUM_THREADS=1 IITM_TEST_BIN="$(abspath $(BUILD))" python3 tests/check_chart_pipeline.py --cuda

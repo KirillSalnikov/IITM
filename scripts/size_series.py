@@ -14,9 +14,9 @@ from types import SimpleNamespace
 
 import numpy as np
 from refinement import (GIB, grids, mode_counts, so3_ram, available_ram, worker_ram, cpu_workers,
-                        accuracy_flags, accuracy_options, adaptive_grids, passes)
+                        accuracy_flags, accuracy_options, adaptive_grids, passes, batch_flag, apply_batch_flag)
 from average import supports_native_blocks, supports_d6h_pairs
-from run import bin_dir, converged, difference, run_case, write
+from run import bin_dir, bore_order_limit, converged, difference, run_case, write
 
 WAVELENGTH = 0.532
 ASPECT = 1.6495721976846451
@@ -235,12 +235,17 @@ def obj_series(root, args, geometry, policy, max_radius):
     from run import main as solve
     nodes = [dict(node=i,radius_eq_um=float(r),ka_eq=2*math.pi*r/args.wavelength,state="queued")
              for i,r in enumerate(np.geomspace(args.radius_min,max_radius,args.count),1)]
-    common = ["--shape", str(args.shape), "--symmetry", args.symmetry, "--auto",
+    shape_args = (["--shape", str(args.shape), "--symmetry", args.symmetry] if args.shape else
+                  ["--cavity-mu", str(args.cavity_mu), "--aspect", str(args.aspect)] if args.cavity_mu else
+                  ["--bore", str(args.bore), "--aspect", str(args.aspect)])
+    common = [*shape_args, "--auto",
               "-n",str(args.index),"-w",str(args.wavelength),"-d",args.device,
               "-e",str(policy["percent"]),"--ldr-percent",str(policy["ldr_percent"]),
               "--average-gib",str(args.average_gib)]
     common.extend(["--layer-rule",args.layer_rule])
     if args.strict: common.append("--strict")
+    if args.convergence_quantity != "mueller-and-ldr":
+        common.extend(["--convergence-quantity", args.convergence_quantity])
     if args.fp64: common.append("--fp64")
     if args.total_threads: common.extend(["-j",str(args.total_threads)])
     if args.min_grid: common.extend(["--min-grid",*map(str,args.min_grid)])
@@ -300,13 +305,18 @@ def main(argv=None, auto_default=False):
     parser.add_argument('-N','--count',type=int,default=200)
     parser.add_argument('--average-gib',type=float,default=46)
     layer_flags(parser)
+    batch_flag(parser)
     args=parser.parse_args(argv)
+    apply_batch_flag(parser, args)
     if bool(args.out) == bool(args.output):
         parser.error("supply one output directory with -o DIR or a positional path")
     args.out = args.output or args.out
     geometry = prepare(args, parser)
     check_layer_rule(parser,args,geometry)
-    policy = accuracy_options(parser, args)
+    limit = 256
+    if geometry and (geometry[2].get("bore") or geometry[2].get("cavity_mu")) and geometry[2]["backend"] == "analytic_hex":
+        limit = bore_order_limit(args)
+    policy = accuracy_options(parser, args, geometry, order_limit=limit)
     adaptive = auto_default or args.auto or args.fp64 or any((args.accuracy is not None, args.strict,
                args.ldr_percent is not None, args.max_grids is not None, args.min_grid))
     args.fp64 = args.fp64 or is_absorbing(args.index)

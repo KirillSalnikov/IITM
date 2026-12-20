@@ -21,9 +21,9 @@ abstract interface
  end subroutine
 end interface
 contains
-subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_path,mirror_polarization,vertical_pairs,azimuth_limit)
+subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_path,mirror_polarization,vertical_pairs,azimuth_limit,azimuth_batch)
          integer,intent(in)::nodr,cyclic_order
-         integer,optional,intent(in)::azimuth_limit
+         integer,optional,intent(in)::azimuth_limit,azimuth_batch
          integer::mcap
          logical,optional,intent(in)::compact_rows,mirror_polarization,vertical_pairs
          logical::single_incident,paired,progress,d6h
@@ -127,9 +127,14 @@ subroutine coefficients(nodr,tc,sm,cyclic_order,compact_rows,read_degree,input_p
 !           the paired +/- v need to be resident together, never all v.
             if(azimuth_limit>0)qspan=8
          endif
+!        For D6h the helicity accumulator is shared by all batches. Only
+!        the input coefficients for the present nonnegative v/6 are live.
+         if(d6h.and.present(azimuth_batch))then
+            if(azimuth_batch>0)qspan=azimuth_batch
+         endif
          do qlo=merge(0,-vmax,paired),qend,qspan
          qhi=min(qend,qlo+qspan-1)
-         if(progress.and.qspan==8)then
+         if(progress.and.qspan<=qend)then
             write(*,'(A,I0,A,I0,A,I0)') 'SO3 azimuth groups ',qlo,'..',qhi,'/',qend
             flush(6)
          endif

@@ -97,23 +97,48 @@ struct BandPlan {
         const int n = order.size();
         if (!g.interpolation || n < 128)
             return nullptr;
-        const bool inner = r <= g.side;
+        // A bore also removes polar caps. Enclose the material itself,
+        // never the equatorial air correction for a solid sphere.
+        const bool inner = !g.bore && r <= g.side;
         if (inner && (!g.inner_id || g.halfheight < g.side || g.spectral_bound < 0. || g.spectral_bound > .03 ||
                       std::pow(g.spectral_bound, 4) > radial_series_tolerance()))
             return nullptr;
         const double extent = std::hypot(g.side, g.halfheight) - g.side;
         if (!(extent > 0.))
             return nullptr;
-        const int next = inner ? 10 + std::clamp(int(4 * (r - g.apothem) / (g.side - g.apothem)), 0, 3)
-                               : std::min(9, int(10 * (r - g.side) / extent));
-        if (next < 1)
-            return nullptr;
-        if (next != band) {
+        int next;
+        double lo, hi;
+        if (g.bore) {
+            // Bands 0..3 grow from the first tangent to the inner wall.
+            // Bands 4..9 span the rest, with a moving lower bound on |cos(theta)|.
+            const double wall = g.apothem * g.bore;
+            auto edge = [](double d, double radius) {
+                return std::sqrt(std::max(0., 1. - (d / radius) * (d / radius)));
+            };
+            if (r <= g.side) {
+                const double width = edge(wall, g.side) / 4.;
+                next = std::min(3, int(edge(wall, r) / width));
+                lo = 0.;
+                hi = (next + 1) * width;
+            } else {
+                const int slot = std::min(5, int(6 * (r - g.side) / extent));
+                next = 4 + slot;
+                const double left = g.side + slot * extent / 6.;
+                const double right = g.side + (slot + 1) * extent / 6.;
+                lo = edge(g.side, left);
+                hi = std::min(edge(wall, right), g.halfheight / left);
+            }
+        } else {
+            next = inner ? 10 + std::clamp(int(4 * (r - g.apothem) / (g.side - g.apothem)), 0, 3)
+                         : std::min(9, int(10 * (r - g.side) / extent));
+            if (next < 1)
+                return nullptr;
             const double anchor =
                 inner ? g.apothem + (next - 9) * .25 * (g.side - g.apothem) : g.side + next * .1 * extent;
-            const double lo = inner ? 0. : std::sqrt(std::max(0., 1. - std::pow(g.side / anchor, 2)));
-            const double hi =
-                inner ? std::sqrt(1. - std::pow(g.apothem / anchor, 2)) : std::min(1., g.halfheight / anchor);
+            lo = inner ? 0. : std::sqrt(std::max(0., 1. - std::pow(g.side / anchor, 2)));
+            hi = inner ? std::sqrt(1. - std::pow(g.apothem / anchor, 2)) : std::min(1., g.halfheight / anchor);
+        }
+        if (next != band) {
             // Within one m block each Gram integrand on the band is a
             // polynomial of degree at most 2L in cos(theta).
             const Grid grid = gauss(b.ms.back().l + 1, lo, hi);

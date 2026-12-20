@@ -7,7 +7,7 @@ integer :: azimuth_limit=0
 ! Native D6h: collect the optical checks on the same pass as the contraction.
 real(8) :: power=0d0,extinction=0d0,energy_defect=0d0,passivity_defect=0d0
 character(4096) :: report_path=''
-logical :: both_polarizations=.false.,vertical_pairs=.false.
+logical :: both_polarizations=.false.,vertical_pairs=.false.,optics_done=.false.
 contains
 subroutine read_line(unit,line)
  integer,intent(in)::unit
@@ -38,7 +38,10 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
  real(8)::ka,aspect
  character(96)::ri,first_ri
  character(512)::line
- character(16)::magic,block_name,first_magic,bullet_tag,theta_tag
+ character(48)::magic,first_magic
+ character(16)::block_name,bullet_tag,theta_tag
+ integer::iostat_bore
+ real(8)::bore
  real(8)::physics(2)
  integer::grid(2)
  complex(8),allocatable::tile(:,:)
@@ -84,7 +87,14 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
    call read_line(unit,line)
    read(line,*)magic,ka,ri,aspect,saved_order,nr,ntheta,sector,parity,nm
    if(both_polarizations.neqv.(magic==bullet_tag.or.magic==theta_tag)) error stop 'invalid polarization layout'
-   if(magic/='IITMDRX3'.and.magic/=bullet_tag.and.magic/=theta_tag.and.magic/='IITMHEX1'.and.magic/='IITMHEX2'.and.magic/='IITMHEX3'.and.magic/='IITMHEX4'.and.magic/='IITMHEX5'.and.magic/='IITMHEX6'.and.magic/='IITMFAC1'.and.magic/='IITMFAC2'.and.magic/='IITMPLN1') error stop 'wrong IITM block format'
+   if(magic(1:7)=='IITMBOR'.or.magic(1:7)=='IITMCAV')then
+    if(index('23456',magic(8:8))==0.or.magic(9:9)/='_') error stop 'invalid hollow prism tag'
+    read(magic(10:),*,iostat=iostat_bore)bore
+    if(iostat_bore/=0) error stop 'invalid hollow prism parameter'
+    if(.not.(bore>0d0.and.bore<1d0)) error stop 'invalid hollow prism parameter'
+   else if(magic/='IITMDRX3'.and.magic/=bullet_tag.and.magic/=theta_tag.and.magic/='IITMHEX1'.and.magic/='IITMHEX2'.and.magic/='IITMHEX3'.and.magic/='IITMHEX4'.and.magic/='IITMHEX5'.and.magic/='IITMHEX6'.and.magic/='IITMFAC1'.and.magic/='IITMFAC2'.and.magic/='IITMPLN1')then
+    error stop 'wrong IITM block format'
+   endif
    if(s==0.and.p==0)then
     first_magic=magic; physics=[ka,aspect]; first_ri=ri; grid=[nr,ntheta]
    endif
@@ -107,7 +117,9 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
        enddo
     endif
     read(unit)tile(:,1:cols)
-    if(d6h)then
+    ! A second azimuth batch rereads these blocks. Count power and
+    ! extinction only once and check mirror symmetry during that pass.
+    if(d6h.and..not.optics_done)then
        broken=.false.
        multiplicity=merge(1d0,2d0,self_mirror)
 !$omp parallel do schedule(static) private(column_power,forward,defect,col,row,i,z) &
@@ -177,6 +189,7 @@ subroutine read_blocks(block_folder,order,vmax,offset,phase,coeff)
   enddo
   deallocate(degree,azimuth,pol,tile)
  enddo
+ if(d6h)optics_done=.true.
 end subroutine
 end module
 program bem_so3
@@ -185,7 +198,8 @@ use iitm_block_input, only: read_blocks,both_polarizations,vertical_pairs,azimut
      report_path,power,extinction,energy_defect,passivity_defect
 implicit none
 logical::compact,native
-integer::n,nt,blk,j,cyclic,rows,l,m
+integer::n,nt,blk,j,cyclic,rows,l,m,qbatch,stat_batch
+character(32)::batch_option
 integer,allocatable::counts(:)
 character(4096)::file,arg,block_folder
 complex(BEM_SO3_STORAGE_KIND),allocatable::tc(:,:,:,:)
@@ -198,6 +212,7 @@ if(trim(arg)=='--workspace')then
  write(*,'(A)') 'iitm_c6v_pairs 1'
  write(*,'(A)') 'iitm_d6h_pairs 1'
  write(*,'(A)') 'iitm_native_max_order 300'
+ write(*,'(A)') 'iitm_d6h_batched 440 8'
  write(*,'(A)') 'iitm_c6v_restricted 440 8'
 #endif
  stop
@@ -222,7 +237,18 @@ else if(command_argument_count()>7)then
  call get_command_argument(8,file);read(file,*)azimuth_limit
  if(azimuth_limit<3.or.azimuth_limit>440)error stop 'invalid azimuth limit'
 endif
-if(n>300.and.(azimuth_limit==0.or.azimuth_limit>178))error stop 'large analytic order requires restricted C6v'
+qbatch=0
+if(trim(arg)=='iitm-d6h-pairs')then
+ if(n>300)qbatch=8
+ call get_environment_variable('IITM_SO3_BATCH',batch_option)
+ if(len_trim(batch_option)>0)then
+    if(verify(trim(batch_option),'0123456789')/=0)error stop 'invalid IITM_SO3_BATCH'
+    read(batch_option,*,iostat=stat_batch)qbatch
+    if(stat_batch/=0.or.qbatch<1.or.qbatch>147)error stop 'IITM_SO3_BATCH must be in [1,147]'
+ endif
+else if(n>300.and.(azimuth_limit==0.or.azimuth_limit>178))then
+ error stop 'large analytic order requires paired D6h or restricted C6v'
+endif
 if(n>256.and..not.native)error stop 'large analytic orders require native IITM blocks'
 if(native.and.cyclic/=6)error stop 'native blocks require sixfold rotation'
 if(len_trim(arg)>0.and..not.(compact.or.native))error stop 'unknown storage layout'
@@ -251,7 +277,7 @@ open(10,file=trim(file),access='stream',form='unformatted',status='old',action='
 read(10)theta
 close(10)
 if(native)then
- call coefficients(n,sm=smc,cyclic_order=cyclic,read_degree=read_blocks,input_path=block_folder,mirror_polarization=.not.both_polarizations,vertical_pairs=vertical_pairs,azimuth_limit=azimuth_limit)
+ call coefficients(n,sm=smc,cyclic_order=cyclic,read_degree=read_blocks,input_path=block_folder,mirror_polarization=.not.both_polarizations,vertical_pairs=vertical_pairs,azimuth_limit=azimuth_limit,azimuth_batch=qbatch)
 else
  call coefficients(n,tc,smc,cyclic,compact)
 endif

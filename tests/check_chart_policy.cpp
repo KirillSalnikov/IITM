@@ -1,8 +1,15 @@
+#include "../src/chart_balance.hpp"
 #include "../src/chart_policy.hpp"
 #include <cassert>
 #include <limits>
 
 int main() {
+    // At ka=200 and L=405 both functions are representable, their ratio overflows.
+    const double r = 1.797081829365e-239, h = 8.87978872344e233;
+    const double s = chart_binary_scale(r, h);
+    assert(std::isfinite(s) && r*s <= h/s && 4*r*s > h/s);
+    assert(chart_binary_scale(0.75, 2.) == 1.);
+    assert(chart_binary_scale(0.25, 4.) == 4.);
     // At fixed L a thin layer at a larger radius allows a longer interval.
     assert(chart_interval_limit(12, 300, 143.13, .1203, 1.3116) == 9);
     assert(chart_interval_limit(12, 368, 261., .1203, 1.3116) == 12);

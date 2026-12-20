@@ -1,5 +1,6 @@
 """Grid selection and measured convergence of orientation-averaged IITM results."""
 import math
+import os
 from pathlib import Path
 
 GIB = 1024**3
@@ -24,6 +25,28 @@ def mode_counts(L):
     return [sum((l-s)//6-(-l-1-s)//6 for l in range(1,L+1)) for s in range(6)]
 
 
+def batch_flag(parser):
+    parser.add_argument("--so3-batch", type=int, metavar="N",
+                        help="D6h azimuth groups per pass, 1..147 (default all at L<=300, 8 above)")
+
+
+def apply_batch_flag(parser, args):
+    if args.so3_batch is not None:
+        if not 1 <= args.so3_batch <= 147:
+            parser.error("--so3-batch requires 1..147 groups")
+        os.environ["IITM_SO3_BATCH"] = str(args.so3_batch)
+
+
+def so3_batch(order):
+    """Number of nonnegative azimuth differences in a D6h batch (0 means all)."""
+    text = os.environ.get("IITM_SO3_BATCH", "")
+    if not text:
+        return 8 if order > 300 else 0
+    if not text.isascii() or not text.isdecimal() or not 1 <= int(text) <= 147:
+        raise ValueError("IITM_SO3_BATCH must be an integer in [1,147]")
+    return int(text)
+
+
 def so3_ram(L, native=False, single_incident=False, vertical_pairs=False):
     n=L*(L+2)
     counts=mode_counts(L)
@@ -39,6 +62,13 @@ def so3_ram(L, native=False, single_incident=False, vertical_pairs=False):
         # has L modes for m=0 and L-|m|+1 for each nonzero m.
         same_m = L*L + 2*sum(j*j for j in range(1, L+1))
         pairs = (pairs+same_m)//2
+        span = so3_batch(L) if single_incident else 0
+        if span:
+            # H(m) counts degrees containing m. The autocorrelation of this
+            # symmetric unimodal sequence peaks in the first batch.
+            h = [min(L, L+1-abs(m)) for m in range(-L, L+1)]
+            pairs = sum(sum(a*b for a,b in zip(h, h[d:]))
+                        for d in range(0, min(6*span, 2*L+1), 6))
     # D6h reconstructs the first diagonal helicity block from the second.
     dm = 128 if single_incident and vertical_pairs else 192
     return (input_bytes+bytes_per_pair*pairs+dm*L**2*q
@@ -90,7 +120,7 @@ def accuracy_flags(parser):
     group = parser.add_argument_group("adaptive grid and convergence")
     group.add_argument("-e", "--accuracy", type=float, metavar="PERCENT",
                        help="maximum change of Mueller elements and backscatter LDR (default 1%%)")
-    group.add_argument("--strict", action="store_true", help="require two consecutive passing refinements")
+    group.add_argument("--strict", action="store_true", help="require two consecutive passing refinements (automatic for analytic hollow prisms)")
     group.add_argument("--ldr-percent", type=float, help="optionally tighten the relative backscatter LDR tolerance")
     group.add_argument('--convergence-quantity',choices=('mueller-and-ldr','mueller'),
                        default='mueller-and-ldr',
@@ -100,7 +130,7 @@ def accuracy_flags(parser):
     group.add_argument("--max-grids", type=int, help="stop with an open convergence status at this many grids")
 
 
-def accuracy_options(parser, args):
+def accuracy_options(parser, args, geometry=None, *, order_limit=256):
     percent = 1. if args.accuracy is None else args.accuracy
     ldr = percent if args.ldr_percent is None else args.ldr_percent
     if not (math.isfinite(percent) and math.isfinite(ldr) and 0 < ldr <= percent):
@@ -109,9 +139,12 @@ def accuracy_options(parser, args):
         parser.error("--max-grids must allow two grids (three with --strict)")
     if args.min_grid:
         l, r, t = args.min_grid
-        if not (1 <= l <= 256 and r > 0 and t >= 2 and t % 2 == 0):
-            parser.error("--min-grid requires 1 <= L <= 256, NR > 0 and even NTHETA >= 2")
-    return dict(percent=percent, ldr_percent=ldr, successive=1+int(args.strict),
+        if not (1 <= l <= order_limit and r > 0 and t >= 2 and t % 2 == 0):
+            parser.error(f"--min-grid requires 1 <= L <= {order_limit}, NR > 0 and even NTHETA >= 2")
+    # Truncation oscillations of a second material interface can give one
+    # misleadingly small grid change, especially in the backscatter LDR.
+    bore = bool(geometry and (geometry[2].get("bore") or geometry[2].get("cavity_mu")) and geometry[2]["backend"] == "analytic_hex")
+    return dict(percent=percent, ldr_percent=ldr, successive=1+int(args.strict or bore),
                 min_grid=args.min_grid, max_grids=args.max_grids,
                 convergence_quantity=getattr(args,'convergence_quantity','mueller-and-ldr'))
 

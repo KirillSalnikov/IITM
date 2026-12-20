@@ -1,5 +1,6 @@
 """Contract radiating spherical modes from a completed native hexagonal T-matrix."""
 import argparse
+import os
 import json
 from pathlib import Path
 import sys
@@ -9,8 +10,10 @@ import time
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
+BIN = Path(os.environ.get("IITM_BIN_DIR", ROOT / "build"))
 sys.path.insert(0, str(ROOT / "scripts"))
-from average import average, check_native_order, bullet_limit
+from refinement import apply_batch_flag, batch_flag, so3_batch
+from average import average, bore_ratio, bullet_limit, check_native_order
 
 
 def coarse_block(path, fine_header, size):
@@ -19,7 +22,7 @@ def coarse_block(path, fine_header, size):
         header = stream.readline().split()
         done = int(stream.readline())
         offset = stream.tell()
-    if (fine_header[0] != b"IITMHEX5" or done < 24 or len(header) != 10 or
+    if (not (fine_header[0] == b"IITMHEX5" or fine_header[0].startswith((b"IITMBOR5_", b"IITMCAV5_"))) or done < 24 or len(header) != 10 or
             header[:5] != fine_header[:5] or header[6:] != fine_header[6:] or
             done != int(header[5]) or done * 2 != int(fine_header[5]) or
             path.stat().st_size != offset + 16 * size**2):
@@ -44,7 +47,7 @@ def average_order(source, output, order, wavelength, threads, angles=None, *, re
         cap = bullet_limit(tag.decode())
         both = bool(cap) or tag in (b"IITMBUL3", b"IITMBUL4")
     if not cap:
-        check_native_order(order, ROOT / "build/compact_so3", both=both)
+        check_native_order(order, BIN / "compact_so3", both=both)
     with tempfile.TemporaryDirectory(dir=output) as temp:
         scratch = Path(temp)
         for sector in range(4):
@@ -55,7 +58,7 @@ def average_order(source, output, order, wavelength, threads, angles=None, *, re
                     header = stream.readline().split()
                     completed = stream.readline()
                     offset = stream.tell()
-                if (len(header) != 10 or header[0] != tag or (not cap and tag not in (b"IITMHEX2", b"IITMHEX3", b"IITMHEX4", b"IITMHEX5", b"IITMHEX6", b"IITMDRX3", b"IITMBUL3", b"IITMBUL4")) or
+                if (len(header) != 10 or header[0] != tag or (not cap and bore_ratio(tag.decode()) is None and tag not in (b"IITMHEX2", b"IITMHEX3", b"IITMHEX4", b"IITMHEX5", b"IITMHEX6", b"IITMDRX3", b"IITMBUL3", b"IITMBUL4")) or
                         (common is not None and common != header[:7]) or
                         int(completed) != int(header[5]) or
                         tuple(map(int, header[7:9])) != (sector, parity)):
@@ -98,12 +101,14 @@ def average_order(source, output, order, wavelength, threads, angles=None, *, re
                             retained += multiplicity * (np.sum(kept.real**2) + np.sum(kept.imag**2))
                             np.ascontiguousarray(kept.T).tofile(stream)
         diagnostics = {} if cap or record_optics else None
-        csca = average(scratch, wavelength, ROOT / "build/compact_so3", threads, angles, diagnostics)
+        csca = average(scratch, wavelength, BIN / "compact_so3", threads, angles, diagnostics)
         for filename in ("mueller.csv", "mueller.npz"):
             (scratch / filename).replace(output / filename)
     report = dict(contraction_order=order, source=str(source.resolve()),
                   omitted_power_fraction=(max(0., 1-retained/total) if total else 0.),
                   contraction_seconds=time.monotonic()-start)
+    if not both:
+        report["so3_batch"] = so3_batch(order) or "all"
     if cap or record_optics:
         # For lossless projected fields this difference measures closure,
         # including the truncated modes, not physical absorption.
@@ -128,12 +133,14 @@ def main(argv=None):
     parser.add_argument("--angles", type=int, default=181, help="Number of uniformly spaced angles including 0 and 180 degrees")
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--output", type=Path, required=True, help="New directory for the Mueller matrix and diagnostics")
+    batch_flag(parser)
     args = parser.parse_args(argv)
+    apply_batch_flag(parser, args)
     if (args.angles < 2 or args.threads < 1 or not np.isfinite(args.wavelength)
             or args.wavelength <= 0):
         parser.error("Use positive threads and wavelength, and at least two angles")
     result = average_order(args.source, args.output, args.order, args.wavelength, args.threads,
-                           np.linspace(0., 180., args.angles), coarse=args.coarse)
+                           np.linspace(0., 180., args.angles), coarse=args.coarse, record_optics=True)
     print(json.dumps(result, indent=2))
 
 

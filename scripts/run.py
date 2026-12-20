@@ -13,8 +13,8 @@ from pathlib import Path
 import subprocess
 import time
 import numpy as np
-from average import average, supports_native_blocks, supports_d6h_pairs, check_native_order
-from refinement import (GIB, accuracy_flags, accuracy_options, adaptive_grids, passes, available_ram,
+from average import average, supports_native_blocks, supports_d6h_pairs, check_native_order, native_order_limit
+from refinement import (GIB, batch_flag, apply_batch_flag, so3_batch, accuracy_flags, accuracy_options, adaptive_grids, passes, available_ram,
                         worker_ram, so3_ram, mode_counts, cpu_workers)
 import math
 
@@ -45,6 +45,11 @@ def write(path, value):
     tmp.replace(path)
 
 
+def hollow_parameters(args):
+    """Return only explicit geometry fields. Keep solid matrix headers unchanged."""
+    return {k: getattr(args,k) for k in ("bore", "cavity_mu") if getattr(args,k,None)}
+
+
 def checkpoint(folder, key, case, args):
     path = folder / f"s{key[0]}p{key[1]}.bin"
     if not path.exists():
@@ -56,8 +61,13 @@ def checkpoint(folder, key, case, args):
         size = os.fstat(f.fileno()).st_size
     L, nr, nt = case
     s, p = key
+    expected = b"IITMFAC2" if getattr(args, "layer_rule", "radial") == "face-normal" else b"IITMHEX2"
+    if getattr(args, "bore", None):
+        expected = f"IITMBOR2_{args.bore:.17g}".encode()
+    if getattr(args, "cavity_mu", None):
+        expected = f"IITMCAV2_{args.cavity_mu:.17g}".encode()
     if (
-        header[0] != (b"IITMFAC2" if getattr(args, "layer_rule", "radial") == "face-normal" else b"IITMHEX2")
+        len(header) != 10 or header[0] != expected
         or [float(header[1]), passive_index(header[2].decode()), float(header[3])] != [args.ka, args.index, args.aspect]
         or list(map(int, header[4:9])) != [L, nr, nt, s, p]
         or not 0 <= done <= nr
@@ -103,6 +113,16 @@ def cache_local_workers(threads):
     return {"cpu1": groups[0], "cpu2": groups[1]}
 
 
+def configure_hollow_cuda(environment, order):
+    """Use one real transfer basis throughout a lossless CUDA sector."""
+    for k, v in (("CUDA_CHART", "1"), ("CHART_REQUIRED", "1"), ("CHART_GROWTH", "1"),
+                 ("CUDA_TF32_PRODUCTS", "0"), ("RADIAL_METHOD", "spectral"), ("RADIAL_SERIES", ".001"),
+                 ("CHART_CONCENTRATION", "1e-6"), ("CHART_ID", "1e-7"), ("RADIAL_NOPIVOT", "1")):
+        environment.setdefault("IITM_" + k, v)
+    if order > 256:
+        environment.setdefault("IITM_CHART_TILE", "1536")
+
+
 def execute(folder, case, key, stop, backend, threads, args, fitted=True, cuda_tile=None, cpu_set=None, standing_packet=False):
     folder.mkdir(exist_ok=True, parents=True)
     exe = bin_dir / ("iitm_hex_cpu" if backend == "cpu" else "iitm_hex_cuda")
@@ -124,6 +144,20 @@ def execute(folder, case, key, stop, backend, threads, args, fitted=True, cuda_t
     )
     environment["IITM_LAYER_RULE"] = getattr(args, "layer_rule", "radial")
     environment["IITM_CHECKPOINT_EVERY"] = str(getattr(args, "checkpoint_every", 8))
+    environment.pop("IITM_HEX_BORE", None)
+    environment.pop("IITM_HOLLOW_STAGED", None)
+    environment.pop("IITM_HEX_CAVITY_MU", None)
+    if hollow_parameters(args):
+        if getattr(args, "cavity_mu", None):
+            environment["IITM_HEX_CAVITY_MU"] = str(args.cavity_mu)
+        else:
+            environment["IITM_HEX_BORE"] = str(args.bore)
+        if args.fast_layers and args.device == backend == "cuda" and args.index > 1:
+            # One device owns all sectors. A hybrid job must be able to
+            # exchange portable checkpoints with the CPU between packets.
+            configure_hollow_cuda(environment, case[0])
+            if args.bore_snapshots:
+                environment.setdefault("IITM_CHART_SAVE_EVERY", "128")
     if getattr(args, "fast_layers", False):
         environment["IITM_FAST_LAYERS"] = "1"
         if backend == "cpu" and (folder / f"s{key[0]}p{key[1]}.cuda.log").exists():
@@ -148,7 +182,7 @@ def execute(folder, case, key, stop, backend, threads, args, fitted=True, cuda_t
 def gpu_gate(root, args, tiled=False):
     # Build two independent full small blocks on this GPU before using target data.
     case = (16, 32, 96)
-    if tiled:
+    if tiled or hollow_parameters(args):
         args = copy.copy(args)
         args.ka = 6.0
     key = (1, 1)
@@ -397,7 +431,8 @@ def run_case(case, args, root, qualified, average_pool=None, previous_average=No
                 time.sleep(3)
     if args.matrix_only:
         write(folder / "matrix.json", dict(case=case, ka=args.ka, index=args.index, aspect=args.aspect,
-                                           wavelength_um=args.wavelength, complete_blocks=len(keys)))
+                                           wavelength_um=args.wavelength, complete_blocks=len(keys),
+                                           **hollow_parameters(args)))
         return None
     if average_pool is not None:
         return average_pool.submit(
@@ -442,6 +477,7 @@ def finish_average(folder, case, args, threads):
             layer_rule=getattr(args, "layer_rule", "radial"),
             average_threads=threads,
             random_orientation="analytic SO(3)",
+            **hollow_parameters(args),
             **diagnostics,
         ),
     )
@@ -479,6 +515,38 @@ def converged(comparison):
     return passes(comparison, {"percent": 1., "ldr_percent": 1.})
 
 
+def bore_order_limit(args):
+    binary = bin_dir / "compact_so3"
+    if not args.fp64 and not is_absorbing(args.index) and binary.is_file() and supports_d6h_pairs(binary):
+        return min(440 if args.device in ("auto","cuda") and args.index > 1 else 368, native_order_limit(binary, d6h=True))
+    return 256
+
+
+def candidate_grids(args, options):
+    if hollow_parameters(args):
+        # The air fraction changes the outer radius at fixed equivalent volume.
+        from mesh_run import grids
+        return grids(args, options, {"outer_radius": args.bore_outer}, order_limit=bore_order_limit(args))
+    return adaptive_grids(args.ka, options)
+
+
+def bore_plan(args, options, grids):
+    from mesh_run import initial_order
+    binary = bin_dir / "compact_so3"
+    native = binary.is_file() and supports_native_blocks(binary)
+    paired = native and supports_d6h_pairs(binary)
+    required = options["successive"] + 1
+    memory = []
+    for order, _, _ in grids:
+        # Four residues, each with two mirror parities and complex FP64 storage.
+        t_bytes = 32 * sum(n*n for n in mode_counts(order)[:4])
+        ram = so3_ram(order, native, single_incident=paired, vertical_pairs=paired)
+        memory.append(dict(L=order, so3_batch=so3_batch(order) or "all", saved_T_GiB=round(t_bytes / GIB, 4), average_RAM_GiB=round(ram / GIB, 3)))
+    return dict(initial_order=initial_order(args.ka, args.bore_outer), order_limit=bore_order_limit(args),
+                min_grids_for_tolerance=required, enough_candidate_grids=len(grids) >= required,
+                resources_per_grid=memory)
+
+
 def automatic_case(args, root, options):
     native = supports_native_blocks(bin_dir / "compact_so3")
     paired = native and supports_d6h_pairs(bin_dir / "compact_so3")
@@ -487,7 +555,7 @@ def automatic_case(args, root, options):
     qualified, cases, comparisons = [], [], []
     previous, streak = None, 0
     reason = "angular_order_limit"
-    for case in adaptive_grids(args.ka, options):
+    for case in candidate_grids(args, options):
         l, _, nt = case
         if so3_ram(l, native, single_incident=paired, vertical_pairs=paired) > budget:
             reason = "average_memory_limit"
@@ -578,9 +646,11 @@ def main(argv=None, auto_default=False, prepared_geometry=None):
     p.add_argument("--gpu-host-threads", type=int, default=2)
     p.add_argument("--chunk", type=int, help="maximum layers per worker packet")
     p.add_argument("--matrix-only", action="store_true", help="save the T matrix and skip orientation averaging")
-    p.add_argument("--checkpoint-every", type=int, default=8, help="checkpoint interval in layers within each packet")
+    p.add_argument("--checkpoint-every", type=int, help="checkpoint interval in layers within each packet")
     layer_flags(p)
+    batch_flag(p)
     args = p.parse_args(argv)
+    apply_batch_flag(p, args)
     if args.output and args.out:
         p.error("specify the output only once")
     args.out = args.output or args.out
@@ -596,9 +666,15 @@ def main(argv=None, auto_default=False, prepared_geometry=None):
     check_layer_rule(p, args, geometry)
     if geometry and geometry[2]["backend"] == "analytic_hex":
         args.aspect = geometry[2]["hex_aspect"]
-    if geometry and args.ka is None and args.radius is None:
+        args.bore = geometry[2].get("bore")
+        args.cavity_mu = geometry[2].get("cavity_mu")
+        if hollow_parameters(args):
+            args.bore_outer = geometry[2]["outer_radius"]
+            if args.matrix_only and not args.case:
+                p.error("specify --case L NR NTHETA for a hollow prism matrix without averaging")
+    if geometry and args.shape and args.ka is None and args.radius is None:
         args.radius = geometry[2]["equivalent_radius_obj"]
-    if auto_default and args.ka is None and args.radius is None:
+    if (auto_default or hollow_parameters(args)) and args.ka is None and args.radius is None:
         p.error("supply -k KA or -r RADIUS")
     if not all(math.isfinite(x) and x > 0 for x in (args.wavelength, args.aspect, args.average_gib)):
         p.error("wavelength, aspect, refractive index and average memory budget must be positive and finite")
@@ -608,9 +684,17 @@ def main(argv=None, auto_default=False, prepared_geometry=None):
         args.ka = 80.
     if not (math.isfinite(args.ka) and args.ka > 0):
         p.error("size must be positive and finite")
+    if hollow_parameters(args) and args.device in (None, "auto"):
+        args.device = "cuda" if (bin_dir/"iitm_hex_cuda").exists() and shutil.which("nvidia-smi") else "cpu"
+    if hollow_parameters(args) and not args.fp64 and not is_absorbing(args.index):
+        args.fast_layers = True
+    dedicated = bool(hollow_parameters(args)) and args.device == "cuda" and args.fast_layers and not is_absorbing(args.index) and args.index > 1
+    args.bore_snapshots = bool(dedicated and args.checkpoint_every is None)
+    if args.checkpoint_every is None:
+        args.checkpoint_every = 2147483647 if args.bore_snapshots else 8
     if args.chunk is None:
-        args.chunk = 32 if auto else 16
-    options = accuracy_options(p, args)
+        args.chunk = 2147483647 if dedicated else (32 if auto else 16)
+    options = accuracy_options(p, args, geometry, order_limit=bore_order_limit(args) if hollow_parameters(args) else 256)
     if auto and args.index == 1:
         p.error("index 1 gives zero scattering; relative Mueller and LDR errors are undefined")
     if is_absorbing(args.index):
@@ -639,9 +723,15 @@ def main(argv=None, auto_default=False, prepared_geometry=None):
     if args.fast_layers and args.fp64:
         p.error("choose either --fp64 or --fast-layers")
     if args.plan:
-        print(json.dumps(dict(ka=args.ka, index=args.index, device=args.device, accuracy=options,
-                              layer_rule=args.layer_rule, layer_precision="complex FP64" if args.fp64 else "fast layers",
-                              candidate_grids=list(adaptive_grids(args.ka, options)), **({"shape":geometry[2]} if geometry else {})), indent=2))
+        grids = list(candidate_grids(args, options))
+        plan = dict(ka=args.ka, index=args.index, device=args.device, accuracy=options,
+                    layer_rule=args.layer_rule, layer_precision="complex FP64" if args.fp64 else "fast layers",
+                    candidate_grids=grids)
+        if geometry:
+            plan["shape"] = geometry[2]
+        if hollow_parameters(args):
+            plan.update(bore_plan(args, options, grids))
+        print(json.dumps(plan, indent=2))
         return 0
     if auto and args.threads is None and args.total_threads is None:
         args.total_threads = min(16, len(os.sched_getaffinity(0)))
@@ -656,7 +746,8 @@ def main(argv=None, auto_default=False, prepared_geometry=None):
     if args.checkpoint_every < 1:
         p.error("checkpoint interval must be positive")
     for L, nr, nt in (args.case or []) + ([args.refine_if_needed] if args.refine_if_needed else []):
-        if not (1 <= L <= 368 and nr > 0 and nt >= 2 and nt % 2 == 0):
+        max_order = 440 if dedicated else 368
+        if not (1 <= L <= max_order and nr > 0 and nt >= 2 and nt % 2 == 0):
             p.error("invalid L, radial or polar grid")
         if L > 256:
             if not args.fast_layers:
@@ -699,7 +790,7 @@ def main(argv=None, auto_default=False, prepared_geometry=None):
         if geometry:
             identity["shape"] = geometry[2]
             if not identity_path.exists() and any(root.glob("L*-r*-t*/*.bin")):
-                p.error("select an output directory with matching OBJ identity")
+                p.error("select an output directory with matching shape identity")
         if identity_path.exists() and json.loads(identity_path.read_text()) != identity:
             p.error("this output directory has different input or precision; select another directory")
         if args.fp64 and not identity_path.exists() and any(root.glob("L*-r*-t*/*.bin")):

@@ -19,6 +19,18 @@ def bullet_limit(tag):
     return limit
 
 
+def bore_ratio(tag):
+    """Decode the through-hole diameter ratio or end-cavity depth, preserving the tag."""
+    if not tag.startswith(("IITMBOR", "IITMCAV")):
+        return None
+    if len(tag) < 10 or tag[7] not in "23456" or tag[8] != "_":
+        raise ValueError("Invalid hollow prism tag")
+    ratio = float(tag[9:])
+    if not 0 < ratio < 1:
+        raise ValueError("Invalid hollow prism parameter")
+    return ratio
+
+
 def blocks(folder):
     if (folder / "mesh.json").exists():
         from mesh_run import mesh_blocks
@@ -39,7 +51,7 @@ def blocks(folder):
             magic, ka, index, aspect, L, nr, nt, sector, parity, n = h
             L, nr, n = map(int, (L, nr, n))
             if (
-                (not mcap and magic not in ("IITMHEX1", "IITMHEX2", "IITMHEX3", "IITMHEX4", "IITMHEX5", "IITMHEX6", "IITMDRX3", "IITMBUL3", "IITMBUL4", "IITMFAC1", "IITMFAC2"))
+                (not mcap and bore_ratio(magic) is None and magic not in ("IITMHEX1", "IITMHEX2", "IITMHEX3", "IITMHEX4", "IITMHEX5", "IITMHEX6", "IITMDRX3", "IITMBUL3", "IITMBUL4", "IITMFAC1", "IITMFAC2"))
                 or magic != tag
                 or (int(sector), int(parity), done) != (s, p, nr)
                 or (seen and seen != h[:7])
@@ -92,23 +104,29 @@ def supports_d6h_pairs(binary):
     return "iitm_d6h_pairs 1" in result.stdout.splitlines()
 
 
-def native_order_limit(binary):
+def native_order_limit(binary, *, d6h=False):
     result = subprocess.run([binary, "--workspace"], capture_output=True, text=True, check=True)
+    if d6h:
+        for line in result.stdout.splitlines():
+            if line.startswith("iitm_d6h_batched "):
+                return int(line.split()[1])
     for line in result.stdout.splitlines():
         if line.startswith("iitm_native_max_order "):
             return int(line.split()[1])
     return 256
 
 
-def check_native_order(order, binary, *, both=False, allow_d6h=True):
+def check_native_order(order, binary, *, both=False, allow_d6h=True, check_memory=True):
     if order <= 256:
         return
-    limit = native_order_limit(binary)
+    limit = native_order_limit(binary, d6h=not both and allow_d6h and supports_d6h_pairs(binary))
     if order > limit:
         raise ValueError(f"Native analytic order {order} exceeds this binary's limit {limit}")
     from refinement import available_ram, so3_ram
     if both and not supports_c6v_pairs(binary):
         raise ValueError("Rebuild compact_so3 for native C6v orders above 256")
+    if not check_memory:
+        return
     paired = both or (allow_d6h and supports_d6h_pairs(binary))
     required = so3_ram(order, native=True, single_incident=not both, vertical_pairs=paired)
     available = available_ram()

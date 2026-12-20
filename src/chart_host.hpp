@@ -1,4 +1,5 @@
 #pragma once
+#include "chart_balance.hpp"
 #include <map>
 #include "chart_cuda.hpp"
 #include "chart_policy.hpp"
@@ -55,7 +56,7 @@ struct DeviceChart {
         const double irregular = std::max(std::abs(w.h[0].imag()), std::abs(w.h[1].imag()));
         if (!(v.l + .5 > radius && irregular > regular && regular > 0.))
             return 1.;
-        return std::ldexp(1., std::ilogb(std::sqrt(irregular / regular)));
+        return chart_binary_scale(regular, irregular);
     }
     std::vector<ChartMode> modes(const Basis &b, bool rescale, const Geometry *geometry = nullptr, double dr = 0.) {
         const int n = order.size();
@@ -87,6 +88,10 @@ struct DeviceChart {
             o.norm = geometry ? geometry->mode_norm(v, radius, dr) : 1.;
             o.momentum = std::sqrt(double(v.l) * (v.l + 1));
             o.weight = float((1. / s) / s);
+            if (!(std::isfinite(o.jt) && std::isfinite(o.yt) && std::isfinite(o.jr) &&
+                  std::isfinite(o.yr) && std::isfinite(o.c)))
+                throw std::runtime_error("invalid balanced radial wave at degree " + std::to_string(v.l)
+                                         + ", radius " + std::to_string(radius));
         }
         if (rescale)
             adopt.clear();
@@ -140,6 +145,19 @@ struct DeviceChart {
         chart_backend::upload(part, n, q, regular, irregular, same_m_pairs(b));
         active = true;
         marched = 0;
+    }
+    void start_empty(const Basis &b) {
+        set_order(b);
+        const int n = int(order.size());
+        if (!n) return;
+        scale.assign(n, 1.);
+        adopt.assign(n, 1);
+        std::vector<float> regular(size_t(n)*n), irregular(size_t(n)*n);
+        for (int d = 0; d < n; ++d)
+            regular[size_t(order[d])*n + d] = 1.f;
+        chart_backend::upload(part, n, q, regular, irregular, same_m_pairs(b));
+        active = true;
+        since = marched = interval = 0;
     }
     // Real parts of the complex solutions span the same space for a lossless T.
     // The first device layer orthonormalizes the chart.
@@ -208,7 +226,7 @@ struct DeviceChart {
                          new_weights,
                          orthonormalize,
                          g.spectral_bound,
-                         r > g.side ? g.concentration : 0.,
+                         (g.bore || r > g.side) ? g.concentration : 0.,
                          plan.get(b, order, g, r),
                          check_no_pivot};
 #ifdef IITM_CPU_CHART
@@ -217,7 +235,7 @@ struct DeviceChart {
 #else
         const bool inner = layer.interpolation && layer.interpolation->band >= 10;
         // The inner band may be enabled for only one mirror parity.
-        if (g.inner_id && r <= g.side)
+        if (g.inner_id && !g.bore && r <= g.side)
             layer.new_weights = true;
         std::vector<double> air;
         if (inner) {
@@ -366,12 +384,13 @@ struct DeviceChart {
         if (!in)
             return false;
         std::vector<int> old_row(n_old); // basis index -> row of the old device order
-        int row = 0;
-        for (int pol : {1, 0})
-            for (int i = 0; i < n_old; ++i)
-                if (b.ms[i].pol == pol)
-                    old_row[i] = row++;
+        // A compressed chart orders the rows by polarization and then m.
+        // Removing the new degrees from that stable order recovers exactly
+        // the old row permutation, including each vertical mirror part.
         set_order(b);
+        int row = 0;
+        for (int i : order)
+            if (i < n_old) old_row[i] = row++;
         scale.assign(n, 1.);
         std::copy(old_scale.begin(), old_scale.end(), scale.begin());
         std::vector<float> regular(size_t(n) * n, 0.f), irregular(size_t(n) * n, 0.f);

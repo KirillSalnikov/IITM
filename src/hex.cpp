@@ -30,7 +30,27 @@ struct Geometry {
     double spectral_bound = -1.;
     double concentration = 0., interpolation = 0.;
     bool inner_id = false;
+    double bore = 0.;  // aligned through-hole diameter / outer vertex diameter
+    // Two aligned hexagonal pyramids cut from opposite end faces.
+    // The full hexagon at each end tapers to a point at |z|=(1-mu)H/2.
+    double cavity_mu = 0.;
     std::vector<std::array<double, 2>> fitted_weight;
+
+    double tip() const { return (1. - cavity_mu) * halfheight; }
+    double void_fraction(double z) const {
+        return cavity_mu ? std::clamp((std::abs(z) - tip()) / (halfheight * cavity_mu), 0., 1.) : bore;
+    }
+    // Positive intersection of a sphere with rho=d*(z-tip)/depth.
+    // d is the circumradius or apothem on the end face. Normalizing the
+    // direction first also works for shallow pits and near the apex.
+    double pit_z(double r, double d) const {
+        if (r <= tip()) return r;
+        if (r >= std::hypot(d, halfheight)) return halfheight;
+        const double depth = halfheight * cavity_mu;
+        const double s = std::hypot(d, depth);
+        const double c = d / s, t = depth / s, a = c * tip();
+        return std::min(r, c * a + t * std::sqrt(std::max(0., (r - a) * (r + a))));
+    }
 
     double mode_norm(const Mode &v, double r, double h) const {
         const double ll = double(v.l) * (v.l + 1);
@@ -125,6 +145,14 @@ std::vector<double> polar_cuts(const Geometry &g, double r) {
     for (double d : {g.side, g.apothem})
         if (d < r)
             cuts.push_back(-std::sqrt(std::max(0., 1 - d * d / (r * r))));
+    if (g.bore)
+        for (double d : {g.side * g.bore, g.apothem * g.bore})
+            if (d < r)
+                cuts.push_back(-std::sqrt(std::max(0., 1 - d * d / (r * r))));
+    if (g.cavity_mu && r > g.tip())
+        for (double d : {g.side, g.apothem})
+            if (r < std::hypot(d, g.halfheight))
+                cuts.push_back(-g.pit_z(r, d) / r);
     if (!g.profile.knots.empty())
         cuts = g.profile.polar_cuts(r);
     return cuts;
@@ -179,7 +207,8 @@ Grid polar_grid(const Geometry &g, double r, int nt, const FrozenPolar &frozen, 
     size_t kept = 0;
     for (size_t j = 0; j < half.x.size(); ++j) {
         const double x = half.x[j];
-        if (r * std::sqrt(1 - x * x) < g.radius(r*x)) {
+        const double rho = r * std::sqrt(1 - x * x);
+        if (rho < g.radius(r*x) && rho >= g.apothem * g.void_fraction(r*x)) {
             half.x[kept] = x;
             half.w[kept] = half.w[j];
             ++kept;
@@ -191,7 +220,8 @@ Grid polar_grid(const Geometry &g, double r, int nt, const FrozenPolar &frozen, 
     half.x.resize(kept);
     half.w.resize(kept);
     if (gram) {
-        const double lo = -std::min(1., g.halfheight / r);
+        const double hole = g.apothem * g.bore / r;
+        const double lo = g.cavity_mu ? -g.pit_z(r, g.apothem) / r : -std::min(std::sqrt(std::max(0., 1. - hole * hole)), g.halfheight / r);
         const double hi = -std::sqrt(std::max(0., 1. - (g.side / r) * (g.side / r)));
         *gram = polar_gram_bound(half.x, half.w, gram_order, lo, hi);
     }
@@ -215,6 +245,21 @@ std::vector<double> fourier(const Geometry &g, double r, const Grid &grid, int L
         const double flat = g.profile.knots.empty() ? g.apothem : HexProfile::c * side;
         if (rho < side)
             arc = rho <= flat ? M_PI / 6 : M_PI / 6 - std::acos(flat / rho);
+        const double cavity = g.void_fraction(z);
+        if (cavity && rho < cavity * side) {
+            // Aligned hexagons have nested arcs [-a,a] on each sextant.
+            // Integrate the two remaining strips. Avoid subtracting two
+            // nearly identical sines for a thin wall.
+            if (rho <= cavity * flat)
+                continue;
+            const double hole = M_PI / 6 - std::acos(cavity * flat / rho);
+            const double width = arc - hole;
+            f[t] = grid.w[t] * 2 * width;
+            for (int q = 6; q <= 2 * L; q += 6)
+                f[size_t(q / 6) * half + t] = grid.w[t] * 4 *
+                    std::cos(.5 * q * (arc + hole)) * std::sin(.5 * q * width) / q;
+            continue;
+        }
         f[t] = grid.w[t] * 2 * arc;
         // A complete circle has only the azimuthally constant harmonic.
         if (arc > 0 && rho > flat)
@@ -328,11 +373,14 @@ void write_mirror(std::ostream &out, const std::vector<Mode> &ms, const Matrix &
 std::pair<int, int> harmonic_support(const std::vector<double> &f, int nt) {
     int begin_harmonic = 0, end_harmonic = nt;
     if (f.size() > size_t(nt)) {
-        // On the partial arcs the sixth harmonic is positive. Its support
-        // contains every higher harmonic of a regular hexagon.
-        while (begin_harmonic < nt && f[nt + begin_harmonic] == 0.)
+        // For nested arcs 0 <= b < a <= pi/6, a partial ring can lose
+        // harmonic 6 only if a+b = pi/6. Then harmonic 12 is nonzero.
+        auto partial = [&](int j) {
+            return f[nt + j] != 0. || (f.size() > size_t(2 * nt) && f[2 * nt + j] != 0.);
+        };
+        while (begin_harmonic < nt && !partial(begin_harmonic))
             ++begin_harmonic;
-        while (end_harmonic > begin_harmonic && f[nt + end_harmonic - 1] == 0.)
+        while (end_harmonic > begin_harmonic && !partial(end_harmonic - 1))
             --end_harmonic;
     }
     return {begin_harmonic, end_harmonic};
@@ -635,6 +683,23 @@ int main(int argc, char **argv) try {
     const char *selected_shape = std::getenv("IITM_HEX_SHAPE");
     const std::string shape = selected_shape ? selected_shape : "prism";
     const bool bullet = shape == "bullet";
+    double bore = 0.;
+    if (const char *v = std::getenv("IITM_HEX_BORE")) {
+        char *end = nullptr;
+        bore = std::strtod(v, &end);
+        if (end == v || *end || !(bore > 0. && bore < 1.) || shape != "prism" || !fitted ||
+            face_normal || contact > 0.)
+            throw std::invalid_argument("IITM_HEX_BORE needs a ratio in (0,1), radial prism panels and no contact warp");
+    }
+    double cavity_mu = 0.;
+    if (const char *v = std::getenv("IITM_HEX_CAVITY_MU")) {
+        char *end = nullptr;
+        cavity_mu = std::strtod(v, &end);
+        if (end == v || *end || !(cavity_mu > 0. && cavity_mu < 1.) || bore ||
+            shape != "prism" || !fitted || face_normal || contact > 0.)
+            throw std::invalid_argument("Two end cavities need 0 < 2h/H < 1 and fitted radial prism panels without a bore");
+    }
+    const bool hollow = bore || cavity_mu;
     const char *polar_setting = std::getenv("IITM_POLAR_FROZEN");
     const bool frozen = polar_setting && std::string(polar_setting) == "1";
     if (dispersion && (shape != "prism" || frozen || ri.real() <= 1.))
@@ -654,9 +719,14 @@ int main(int argc, char **argv) try {
     int mmax = cap_setting ? std::stoi(cap_setting) : 0;
     if (cap_setting && (!bullet || mmax < 3 || mmax > 440 || std::to_string(mmax) != cap_setting))
         throw std::invalid_argument("IITM_BULLET_MMAX requires a bullet and an integer in [3,440]");
-    if (L > 384 && (!mmax || mmax > 178))
-        throw std::invalid_argument("orders above 384 require a restricted bullet basis");
+    const bool bore_state = hollow && std::getenv("IITM_HOLLOW_STAGED");
+    if (bore_state && (backend != "cuda" || ri.imag() || std::getenv("IITM_FULL_SECTORS")))
+        throw std::invalid_argument("staged hollow charts require lossless CUDA mirror sectors");
+    if (L > 384 && (!mmax || mmax > 178) && !(hollow && L <= 440 && backend == "cuda" &&
+        std::getenv("IITM_CHART_TILE") && std::getenv("IITM_CUDA_CHART") && !ri.imag()))
+        throw std::invalid_argument("orders above 384 require a restricted bullet or tiled hollow CUDA chart");
     const char *projection = std::getenv("IITM_CHART_PROJECT");
+    const bool state_packets = projection || bore_state;
     const int output_degree = projection ? std::stoi(projection) : 0;
 #ifdef IITM_CPU_CHART
     constexpr bool cpu_chart = true;
@@ -693,15 +763,26 @@ int main(int argc, char **argv) try {
     FileLock lock(dir / (id + ".lock"));
     std::ostringstream key;
     key << std::setprecision(17);
-    if (mmax) key << "IITMBT" << mmax << ' ';
+    if (hollow)
+        key << (bore ? "IITMBOR" : "IITMCAV") << (dispersion ? "6" : nested ? "5" : frozen ? "4" : midpoint ? "3" : "2")
+            << "_" << (bore ? bore : cavity_mu) << ' ';
+    else if (mmax) key << "IITMBT" << mmax << ' ';
     else if (bullet) key << "IITMBUL4 ";
     else key << (shape=="droxtal" ? "IITMDRX" : face_normal ? "IITMFAC" : "IITMHEX") << (dispersion ? "6 " : nested ? "5 " : frozen ? "4 " : midpoint ? "3 " : fitted ? "2 " : "1 ");
     key << ka << ' ' << index_token(ri) << ' ' << aspect
         << ' ' << L << ' ' << nr << ' ' << nt << ' ' << sector << ' ' << parity << ' ' << n;
     double flat = ka * std::cbrt(4 * M_PI / (3 * (std::sqrt(3.) / 2) * aspect));
+    // ka is defined by the volume of material, excluding the air channel.
+    if (bore)
+        flat /= std::cbrt((1. - bore) * (1. + bore));
+    // Two similar pyramids of total height mu*H remove mu/3 of the volume.
+    if (cavity_mu)
+        flat /= std::cbrt(1. - cavity_mu / 3.);
     Geometry g{flat / std::sqrt(3.), flat / 2, flat * aspect / 2, ri.real(), ri.imag(), face_normal, nt};
     g.dispersion = dispersion;
-    double rmin = std::min(g.halfheight, g.apothem);
+    g.bore = bore;
+    g.cavity_mu = cavity_mu;
+    double rmin = bore ? bore * g.apothem : std::min(g.tip(), g.apothem);
     Grid radii, theta;
     if (shape!="prism") {
         g.profile.init(shape,ka,aspect);
@@ -720,6 +801,20 @@ int main(int argc, char **argv) try {
         for (double r : {g.side, g.halfheight, std::hypot(g.apothem, g.halfheight)})
             if (r > rmin && r < hi)
                 cuts.push_back(r);
+        if (bore) {
+            for (double r : {g.apothem, bore * g.side, std::hypot(bore * g.apothem, g.halfheight),
+                             std::hypot(bore * g.side, g.halfheight)})
+                if (r > rmin && r < hi)
+                    cuts.push_back(r);
+        }
+        if (cavity_mu) {
+            // The curve of the inner vertices also crosses the apothem
+            // of the outer hexagon. Keep the ordering fixed on a panel.
+            const double meet = g.tip() + g.halfheight * cavity_mu * (g.apothem / g.side);
+            for (double r : {g.apothem, g.tip(), std::hypot(g.apothem, meet)})
+                if (r > rmin && r < hi)
+                    cuts.push_back(r);
+        }
         // Round the allocation once on the coarsest grid. Every subsequent
         // doubling then halves the step on EACH interval, including short ones.
         int base = nr;
@@ -728,6 +823,15 @@ int main(int argc, char **argv) try {
                 base /= 2;
         radii = contact > 0. ? contact_grid<Grid>(cuts, nr, g.apothem, g.halfheight, contact)
                              : panels(base, cuts, false, midpoint, {}, nr / base);
+        if (bore) {
+            // The first radius and the highest order give the most extreme
+            // evanescent waves. Fail before allocating or saving any blocks.
+            const auto v = wave(L, 1, radii.x.front());
+            for (int h = 0; h < 2; ++h)
+                if (!std::isfinite(v.j[h]) || !std::isfinite(v.h[h].imag()))
+                    throw std::range_error("bore too small for FP64 radial waves at this L; "
+                                           "try --shape FILE.obj --scaled-waves");
+        }
         if (phase_fit) {
             matched_phase_weight(false, g.index*g.index, 0., *std::max_element(radii.w.begin(), radii.w.end()));
             g.fitted_weight.resize(L+1);
@@ -782,7 +886,7 @@ int main(int argc, char **argv) try {
         g.interpolation = std::strtod(v, &end);
         if (end == v || *end || !(g.interpolation >= 0. && g.interpolation <= .001))
             throw std::invalid_argument("IITM_CHART_ID expects an interpolation tolerance in [0,0.001]");
-        if (g.interpolation && (!g.concentration || !spectral || std::getenv("IITM_CHART_FROM")))
+        if (g.interpolation && (!g.concentration || !spectral || (!bore_state && std::getenv("IITM_CHART_FROM"))))
             throw std::invalid_argument(
                 "IITM_CHART_ID requires chart concentration, spectral radial polynomials and no cross-order promotion");
     }
@@ -800,7 +904,7 @@ int main(int argc, char **argv) try {
     // modify its files, or let a replay masquerade as an ordinary restart.
     const char *replay = std::getenv("IITM_BENCH_SEED");
     if (replay) {
-        if (!series || flow || projection || !*replay || !fs::is_regular_file(replay) ||
+        if (!series || flow || state_packets || !*replay || !fs::is_regular_file(replay) ||
             std::getenv("IITM_CHART_FROM"))
             throw std::invalid_argument("IITM_BENCH_SEED requires a portable block and radial series");
         for (const auto &item : fs::directory_iterator(dir))
@@ -829,6 +933,14 @@ int main(int argc, char **argv) try {
             option << " InnerID1";
         if (replay)
             option << " Replay1 " << fs::absolute(source_file).string();
+        if (bore_state) {
+            if (const char *from = std::getenv("IITM_CHART_FROM")) {
+                std::ifstream prior(fs::path(from) / policy.filename());
+                std::string line;
+                if (!std::getline(prior, line) || line != option.str())
+                    throw std::runtime_error("incompatible radial series at hollow stage transition");
+            }
+        }
         if (fs::exists(policy)) {
             std::ifstream saved(policy);
             std::string line;
@@ -846,7 +958,7 @@ int main(int argc, char **argv) try {
     }
     // A compatible native CPU/GPU snapshot already contains the evolving basis.
     std::ifstream input;
-    if (projection && fs::exists(file))
+    if (state_packets && fs::exists(file))
         throw std::runtime_error("projected output already exists " + file.string());
     if (fs::exists(source_file)) {
         input.open(source_file, std::ios::binary);
@@ -897,6 +1009,8 @@ int main(int argc, char **argv) try {
                       !std::getenv("IITM_FULL_Q") && !std::getenv("IITM_COMPLEX_ACTION"));
     if (bullet && backend=="cuda" && !chart_mode)
         throw std::invalid_argument("CUDA bullet requires fast chart layers");
+    if (hollow && L > 384 && !chart_mode)
+        throw std::invalid_argument("a large hollow prism requires a real CUDA chart");
     if (growth && !chart_mode)
         throw std::invalid_argument("chart growth requires IITM_CUDA_CHART=1");
     const bool require_chart = g.concentration || growth || bullet || ((series || std::getenv("IITM_CHART_REQUIRED")) && chart_mode);
@@ -958,7 +1072,7 @@ int main(int argc, char **argv) try {
     // in one atomic checkpoint. Intermediate layers never go through a
     // truncated T-matrix, including at a change of spherical order.
     const fs::path state_file = dir / (id + ".state");
-    if (projection) {
+    if (state_packets) {
         if (!chart_mode || finish != "fp32" || checkpoint_every != nr || chart_save)
             throw std::invalid_argument("projected output requires one FP32 checkpoint per chart packet");
         auto source = state_file;
@@ -1051,6 +1165,23 @@ int main(int argc, char **argv) try {
             std::clog << "chart continues at layer " << done << '\n';
     }
 #endif
+    // A later order need only be representable at the resumed radius.
+    // The full spherical core is used only when starting from scratch.
+    if (cavity_mu && done < std::min(nr, stop)) {
+        const auto v = wave(L, 1, done == 0 ? rmin : radii.x[done]);
+        for (int h = 0; h < 2; ++h)
+            if (!std::isfinite(v.j[h]) || !std::isfinite(v.h[h].imag()))
+                throw std::range_error("end cavity leaves too small a core for this stage order");
+    }
+    // A bore starts with zero scattering. Form its regular identity directly
+    // in the device basis, avoiding a zero complex matrix and two FP64 copies.
+#if defined(WITH_CUDA) || defined(IITM_CPU_CHART)
+    if (bore && chart_mode && !restored && done == 0) {
+        charts[0].start_empty(first);
+        if (split) charts[1].start_empty(second);
+        restored = true;
+    }
+#endif
     if (!restored && done < std::min(nr, stop)) {
         if (input.is_open()) {
             if (split)
@@ -1062,11 +1193,13 @@ int main(int argc, char **argv) try {
             if (!input || input.peek() != EOF)
                 throw std::runtime_error("incompatible or incomplete checkpoint " + source_file.string());
         } else {
-            // The spherical core is diagonal in either reflection eigenbasis.
+            // A sphere inside the axial bore contains only the host medium.
+            // Its T-matrix is identically zero in both reflection eigenbases.
             std::vector<std::array<Z, 2>> core(L + 1);
-            for (int l = 1; l <= L; ++l)
-                for (int pol = 0; pol < 2; ++pol)
-                    core[l][pol] = mie(l, pol, rmin, ri);
+            if (!bore)
+                for (int l = 1; l <= L; ++l)
+                    for (int pol = 0; pol < 2; ++pol)
+                        core[l][pol] = mie(l, pol, rmin, ri);
             auto initialize = [&](Matrix &part, const Basis &b) {
                 part.a.resize(size_t(part.n) * part.n);
                 for (int i = 0; i < part.n; ++i)
@@ -1202,7 +1335,7 @@ int main(int argc, char **argv) try {
                         throw std::runtime_error("cannot restart on the standard CUDA layers");
                     }
                     weights_sent = true;
-                    if (checkpoint && (!projection || rad+1==nr)) {
+                    if (checkpoint && (!state_packets || rad+1==nr)) {
                         chart.finish(part, b, finish == "fp64" || (finish == "final" && rad + 1 == nr), output_degree);
                         for (Z v : part.a)
                             if (!std::isfinite(v.real()) || !std::isfinite(v.imag()))
@@ -1236,7 +1369,7 @@ int main(int argc, char **argv) try {
         } else
             advance(T, first, first_chart);
 #if defined(WITH_CUDA) || defined(IITM_CPU_CHART)
-        if (checkpoint && projection && rad+1<nr) {
+        if (checkpoint && state_packets && rad+1<nr) {
             std::ofstream out(temp, std::ios::binary);
             out << key.str() << '\n' << rad+1 << '\n';
             for (auto &chart : charts)

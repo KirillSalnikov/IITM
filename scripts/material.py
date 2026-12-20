@@ -22,6 +22,8 @@ def layer_flags(parser):
 
 def check_layer_rule(parser, args, geometry):
     if args.layer_rule == "face-normal":
+        if geometry and (geometry[2].get("bore") or geometry[2].get("cavity_mu")):
+            parser.error("a hollow prism requires --layer-rule radial")
         if not is_absorbing(args.index):
             parser.error("--layer-rule face-normal requires an absorbing index")
         if geometry and geometry[2]["backend"] != "analytic_hex":

@@ -229,6 +229,59 @@ def symmetry_group(points, edges):
     return result
 
 
+def axial_channel(corners, edges):
+    """Match both regular hexagonal rims and their actual crease connectivity."""
+    if len(corners) != 24 or len(edges) != 36:
+        return None
+    h = max(corners[:, 2])
+    rho = np.linalg.norm(corners[:, :2], axis=1)
+    inner, outer = float(min(rho)), float(max(rho))
+    if inner <= TOL or outer - inner <= TOL or h <= TOL:
+        return None
+    tip = corners[np.argmax(rho), :2]
+    angle = np.arctan2(tip[1], tip[0]) + np.arange(6) * (np.pi / 3)
+    directions = np.column_stack((np.cos(angle), np.sin(angle)))
+    expected = np.array([[*(d * r), z] for r in (outer, inner) for z in (-h, h) for d in directions])
+    distances, ids = cKDTree(corners).query(expected)
+    if max(distances) > TOL or len(set(ids)) != 24:
+        return None
+    # Ring segments and axial edges only. No rotated bore, taper or cap.
+    for i in range(24):
+        for j in (i - i % 6 + (i + 1) % 6, i + (6 if i % 12 < 6 else -6)):
+            if tuple(sorted((ids[i], ids[j]))) not in edges:
+                return None
+    return tip, 2 * h / (np.sqrt(3) * outer), inner / outer
+
+
+def axial_cavities(corners, edges):
+    """Recognize MBS-fast type 10 from both vertex positions and the crease graph."""
+    if len(corners) != 14 or len(edges) != 30:
+        return None
+    r = np.linalg.norm(corners[:, :2], axis=1)
+    tip = corners[np.argmax(r), :2]
+    radius, height = max(r), max(corners[:, 2])
+    axial = corners[r < TOL]
+    if len(axial) != 2 or radius <= TOL:
+        return None
+    z0 = max(axial[:, 2])
+    if not TOL < z0 < height-TOL:
+        return None
+    angle = np.arctan2(tip[1], tip[0]) + np.arange(6) * (np.pi/3)
+    v = radius * np.column_stack((np.cos(angle), np.sin(angle)))
+    expected = np.array([[*xy, z] for z in (-height,height) for xy in v] + [[0,0,-z0],[0,0,z0]])
+    distances, ids = cKDTree(corners).query(expected)
+    if max(distances) > TOL or len(set(ids)) != 14:
+        return None
+    # Six vertical creases, both rings and twelve inclined creases to the two tips.
+    graph = [(i,i+6) for i in range(6)]
+    for k in (0,1):
+        for i in range(6):
+            graph.extend([(6*k+i,6*k+(i+1)%6),(6*k+i,12+k)])
+    if any(tuple(sorted((ids[i],ids[j]))) not in edges for i,j in graph):
+        return None
+    return tip, 2 * height / (np.sqrt(3) * radius), 1 - z0 / height
+
+
 def inspect_obj(path, symmetry="auto", point_joined=False):
     v, tri, corners, edges, center, radius = read_surface(path, point_joined)
     group = symmetry_group(v[corners], edges)
@@ -278,6 +331,15 @@ def inspect_obj(path, symmetry="auto", point_joined=False):
                 frame = np.column_stack((x, np.cross(z, x), z))
                 aligned = v @ frame
                 aspect = 2 * h / (np.sqrt(3) * rad)
+    channel = cavity = None
+    if order == 6 and horizontal and vertical is not None:
+        channel = axial_channel(aligned[corners], edges)
+        cavity = axial_cavities(aligned[corners], edges)
+        if channel is not None or cavity is not None:
+            tip, aspect, fraction = channel if channel is not None else cavity
+            x = unit(frame[:, :2] @ tip)
+            frame = np.column_stack((x, np.cross(z, x), z))
+            aligned = v @ frame
     meta = dict(
         sha256=hashlib.sha256(Path(path).read_bytes()).hexdigest(),
         center_obj=center.tolist(),
@@ -293,6 +355,10 @@ def inspect_obj(path, symmetry="auto", point_joined=False):
         hex_aspect=aspect,
         point_joined=point_joined,
     )
+    if channel is not None:
+        meta["bore"] = fraction
+    if cavity is not None:
+        meta["cavity_mu"] = fraction
     return aligned, tri, meta
 
 

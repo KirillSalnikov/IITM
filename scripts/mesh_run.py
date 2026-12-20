@@ -13,11 +13,12 @@ from refinement import available_ram, GIB
 from mesh_worker import MeshWorker
 
 
-def shape_flags(parser, default_aspect):
-    parser.add_argument('--scaled-waves', action='store_true',
-                        help='scale outgoing radial waves in the mesh layer update')
-    parser.add_argument('--point-joined', action='store_true',
-                        help='allow convex closed shells joined at exactly one common vertex; verify no overlap')
+def column_shape_flags(parser, default_aspect):
+    """Geometry options shared by the automatic and staged column drivers."""
+    parser.add_argument("--bore", type=float, metavar="RATIO",
+                        help="coaxial hexagonal through-hole diameter / outer diameter (0 < ratio < 1)")
+    parser.add_argument("--cavity-mu", type=float, metavar="MU",
+                        help="two blind hexagonal pyramids cut from opposite ends, mu = 2*depth/height in (0,1)")
     shape = parser.add_mutually_exclusive_group()
     shape.add_argument(
         "-a", "--aspect", type=float, default=default_aspect, help="prism height / flat-to-flat diameter"
@@ -29,6 +30,15 @@ def shape_flags(parser, default_aspect):
         metavar="FILE.obj",
         help="closed OBJ surface, scaled to the specified equivalent radius",
     )
+    parser.set_defaults(symmetry="auto", point_joined=False, scaled_waves=False)
+
+
+def shape_flags(parser, default_aspect):
+    parser.add_argument('--scaled-waves', action='store_true',
+                        help='scale outgoing radial waves in the mesh layer update')
+    parser.add_argument('--point-joined', action='store_true',
+                        help='allow convex closed shells joined at exactly one common vertex; verify no overlap')
+    column_shape_flags(parser, default_aspect)
     parser.add_argument(
         "--symmetry",
         choices=("auto", "none"),
@@ -38,11 +48,35 @@ def shape_flags(parser, default_aspect):
 
 
 def prepare(args, parser):
+    bore = getattr(args, "bore", None)
+    mu = getattr(args, "cavity_mu", None)
+    if mu is not None:
+        if bore is not None or args.shape or not 0 < mu < 1:
+            parser.error("--cavity-mu needs 0 < 2h/H < 1 without --bore or --shape")
+        if not math.isfinite(args.aspect) or args.aspect <= 0:
+            parser.error("aspect must be positive and finite")
+    if bore is not None:
+        if args.shape or not 0 < bore < 1:
+            parser.error("--bore needs a diameter ratio in (0,1) and cannot be combined with --shape")
+        if not math.isfinite(args.aspect) or args.aspect <= 0:
+            parser.error("aspect must be positive and finite")
     if not args.shape:
         if args.point_joined or args.scaled_waves:
             parser.error('--point-joined and --scaled-waves require --shape')
         if args.symmetry != "auto":
             parser.error("--symmetry none requires --shape")
+        if mu is not None:
+            flat = (4*math.pi / (3*math.sqrt(3)/2 * args.aspect * (1.-mu/3))) ** (1./3)
+            return None, None, dict(backend="analytic_hex", hex_aspect=args.aspect, cavity_mu=mu,
+                                    outer_radius=flat*math.hypot(1/math.sqrt(3), args.aspect/2),
+                                    inner_radius=flat*min(1., (1.-mu)*args.aspect)/2, core_material=1,
+                                    cyclic=6, use_vertical=True, use_horizontal=True, isometries=24)
+        if bore is not None:
+            flat = (4*math.pi / (3*math.sqrt(3)/2 * args.aspect * (1.-bore)*(1.+bore))) ** (1./3)
+            return None, None, dict(backend="analytic_hex", hex_aspect=args.aspect, bore=bore,
+                                    outer_radius=flat*math.hypot(1/math.sqrt(3), args.aspect/2),
+                                    inner_radius=flat*bore/2, core_material=0, cyclic=6,
+                                    use_vertical=True, use_horizontal=True, isometries=24)
         return None
     from obj_geometry import core_geometry, inspect_obj
 
@@ -58,6 +92,12 @@ def prepare(args, parser):
     meta['scaled_waves'] = args.scaled_waves
     meta["backend"] = "analytic_hex" if meta["hex_aspect"] and args.symmetry == "auto" else "mesh"
     meta["inner_radius"], meta["outer_radius"], meta["core_material"] = core_geometry(v, tri)
+    if meta.get("bore") and (args.scaled_waves or meta["core_material"]):
+        meta["backend"] = "mesh"
+    if args.scaled_waves and meta["core_material"]:
+        parser.error("--scaled-waves requires an empty core. Omit it for a solid core or two blind cavities.")
+    if meta.get("cavity_mu") and not meta["core_material"]:
+        meta["backend"] = "mesh"
     if meta["backend"] == "analytic_hex":
         args.aspect = meta["hex_aspect"]
     return v, tri, meta
@@ -158,23 +198,27 @@ def load_mesh_block(folder,info,s,parity,ms,vertical=-1):
     return matrix
 
 
-def grids(args, options, meta):
+def initial_order(ka, outer_radius):
+    x = ka * outer_radius
+    return max(3, math.ceil(x + 3 * np.cbrt(x) + 1))
+
+
+def grids(args, options, meta, *, order_limit=256):
     if args.case:
         yield from args.case
         return
-    x = args.ka * meta["outer_radius"]
-    l = max(3, math.ceil(x + 3 * np.cbrt(x) + 1))
+    l = initial_order(args.ka, meta["outer_radius"])
     r = max(16, 3 * l)
     t = max(24, 4 * l)
     lo = options["min_grid"] or (1, 1, 2)
     l, r, t = max(l, lo[0]), max(r, lo[1]), max(t, lo[2])
     count = 0
-    while l <= 256 and (not options["max_grids"] or count < options["max_grids"]):
+    while l <= order_limit and (not options["max_grids"] or count < options["max_grids"]):
         yield (l, r, t)
         count += 1
-        if l == 256:
+        if l == order_limit:
             break
-        l, r, t = min(256, max(l + 2, math.ceil(l * 1.16))), math.ceil(r * 1.4), 2 * math.ceil(t * 0.7)
+        l, r, t = min(order_limit, max(l + 2, math.ceil(l * 1.16))), math.ceil(r * 1.4), 2 * math.ceil(t * 0.7)
 
 
 def measured_mesh_change(previous,current,ldr,options):
