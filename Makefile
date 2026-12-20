@@ -88,6 +88,7 @@ check: $(BUILD)/check_radial_spectrum $(BUILD)/iitm_hex_cpu_chart $(BUILD)/check
 	OPENBLAS_NUM_THREADS=1 python3 tests/check_bullet_band.py
 	OPENBLAS_NUM_THREADS=1 python3 tests/check_chart_pipeline.py
 	OPENBLAS_NUM_THREADS=1 python3 tests/check_power_tail.py
+	OPENBLAS_NUM_THREADS=1 python3 tests/check_angle_bound.py
 
 check-cuda: $(BUILD)/check_scaled_waves $(BUILD)/check_shifted_sphere $(BUILD)/iitm_mesh_cuda $(BUILD)/iitm_mesh_cpu $(BUILD)/iitm_hex_cpu $(BUILD)/compact_so3 $(BUILD)/iitm_hex_cuda
 	$(BUILD)/check_scaled_waves

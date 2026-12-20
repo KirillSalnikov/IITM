@@ -135,7 +135,7 @@ def analyze(diag, joint, tol, *, lossless=True):
     return data, result
 
 
-def run(source, output, tol=0.01, trace=False, batch=64):
+def run(source, output, tol=0.01, trace=False, batch=64, *, verbose=True):
     if output.exists():
         raise FileExistsError(output)
     tic = time.monotonic()
@@ -154,7 +154,8 @@ def run(source, output, tol=0.01, trace=False, batch=64):
     )
     text = json.dumps(result, indent=2, allow_nan=False)
     (output / "summary.json").write_text(text + "\n")
-    print(text)
+    if verbose:
+        print(text)
     return result
 
 

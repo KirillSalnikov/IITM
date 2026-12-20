@@ -128,7 +128,10 @@ def main(argv=None):
     parser.add_argument("source", type=Path, help="Directory with four C6v or eight mirror-parity native blocks")
     parser.add_argument("--coarse", type=Path,
                         help="Matching nested N-layer blocks for Richardson extrapolation of a 2N-layer source")
-    parser.add_argument("--order", type=int, required=True, help="Highest multipole in the contraction")
+    order = parser.add_mutually_exclusive_group(required=True)
+    order.add_argument("--order", type=int, help="Highest multipole in the contraction")
+    order.add_argument("--angular-tol", type=float,
+                       help="Adapt the order to this fraction of full M11 at every angle (0.01 = 1%%)")
     parser.add_argument("--wavelength", type=float, required=True, help="Physical wavelength in micrometres")
     parser.add_argument("--angles", type=int, default=181, help="Number of uniformly spaced angles including 0 and 180 degrees")
     parser.add_argument("--threads", type=int, default=2)
@@ -139,6 +142,17 @@ def main(argv=None):
     if (args.angles < 2 or args.threads < 1 or not np.isfinite(args.wavelength)
             or args.wavelength <= 0):
         parser.error("Use positive threads and wavelength, and at least two angles")
+    if args.angular_tol is not None:
+        if args.coarse is not None:
+            parser.error("--angular-tol requires a single native source, omit --coarse")
+        from angle_bound import adaptive_average
+        try:
+            result = adaptive_average(args.source, args.output, args.wavelength, args.threads,
+                                      args.angles, args.angular_tol, average_order)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(result, indent=2))
+        return
     result = average_order(args.source, args.output, args.order, args.wavelength, args.threads,
                            np.linspace(0., 180., args.angles), coarse=args.coarse, record_optics=True)
     print(json.dumps(result, indent=2))
